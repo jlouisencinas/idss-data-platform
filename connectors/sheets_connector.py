@@ -207,6 +207,32 @@ def ensure_sheet(spreadsheet_id: str, title: str, headers: list = None) -> None:
         logger.error(f"Sheets ensure_sheet error [{title}]: {e}")
 
 
+def replace_sheet_values(spreadsheet_id: str, title: str, values: list) -> bool:
+    """
+    Overwrite an entire tab with `values` (a list of row lists): ensure the
+    sheet exists, clear its current contents, then write the new rows from A1.
+    Used to rebuild small derived sheets (e.g. OFFICIAL_BRANCH_MTD) each run.
+    """
+    try:
+        ensure_sheet(spreadsheet_id, title)
+        service = _get_sheets_service()
+        service.spreadsheets().values().clear(
+            spreadsheetId=spreadsheet_id, range=title, body={}
+        ).execute()
+        if values:
+            service.spreadsheets().values().update(
+                spreadsheetId=spreadsheet_id,
+                range=f"{title}!A1",
+                valueInputOption="USER_ENTERED",
+                body={"values": values},
+            ).execute()
+        logger.info(f"Replaced contents of '{title}' ({len(values)} row(s)).")
+        return True
+    except HttpError as e:
+        logger.error(f"replace_sheet_values error [{title}]: {e}")
+        return False
+
+
 def get_sheet_id(spreadsheet_id: str, title: str):
     """Return the numeric sheetId (gid) for a tab title, or None if not found."""
     try:
