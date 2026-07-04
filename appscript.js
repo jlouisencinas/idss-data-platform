@@ -693,7 +693,26 @@ function buildBranchApeReconciliation() {
     rawTotals[rBranch].ape += num(rawData[r][rawApeCol]);
   }
 
-  // ── Merge branches, compute diffs ───────────────────────────────────────────
+  // ── Official per-branch MTD (validation baseline) ───────────────────────────
+  // OFFICIAL_BRANCH_MTD is published by the Python pipeline from the consolidated
+  // Unit Production Summary PDF, keyed by the exact Database BRANCH value.
+  // Columns: BRANCH, OFFICIAL LABEL, MTD APE.
+  const official = {};   // DB BRANCH (upper) -> official MTD APE
+  const offSheet = ss.getSheetByName("OFFICIAL_BRANCH_MTD");
+  if (offSheet && offSheet.getLastRow() > 1) {
+    const od = offSheet.getDataRange().getValues();
+    for (var oi = 1; oi < od.length; oi++) {
+      var key = String(od[oi][0]).trim().toUpperCase();
+      if (key) official[key] = num(od[oi][2]);
+    }
+  }
+  const hasOfficial = Object.keys(official).length > 0;
+  const officialFor = function (branch) {
+    var v = official[String(branch).trim().toUpperCase()];
+    return (v === undefined) ? null : v;
+  };
+
+  // ── Merge branches, compute diffs (incl. vs official) ───────────────────────
   const branches = {};
   Object.keys(dbTotals).forEach(function (b) { branches[b] = true; });
   Object.keys(rawTotals).forEach(function (b) { branches[b] = true; });
@@ -701,17 +720,31 @@ function buildBranchApeReconciliation() {
   const rows = Object.keys(branches).map(function (b) {
     var db  = dbTotals[b]  || { ape: 0 };
     var raw = rawTotals[b] || { ape: 0 };
+    var off = officialFor(b);                       // null when not found
+    var missing = (off === null);
+    var tally;
+    if (missing)                                             tally = "—";
+    else if (Math.round((db.ape - off) * 100) === 0 &&
+             Math.round((raw.ape - off) * 100) === 0)        tally = "✓ OK";
+    else                                                     tally = "✗ CHECK";
     return {
-      branch: b,
-      dbApe:  db.ape,
-      rawApe: raw.ape,
-      diff:   db.ape - raw.ape,
+      branch:   b,
+      dbApe:    db.ape,
+      rawApe:   raw.ape,
+      diff:     db.ape - raw.ape,
+      official: missing ? "" : off,
+      dbOff:    missing ? "" : db.ape - off,
+      rawOff:   missing ? "" : raw.ape - off,
+      tally:    tally,
+      mismatch: (tally === "✗ CHECK"),
+      dev:      missing ? Math.abs(db.ape - raw.ape) : Math.abs(db.ape - off),
     };
   });
 
-  // Sort by |DIFF| desc so mismatches float to the top, then by branch name.
+  // Sort: rows needing review first, then largest deviation, then branch name.
   rows.sort(function (a, b) {
-    var d = Math.abs(b.diff) - Math.abs(a.diff);
+    if (a.mismatch !== b.mismatch) return a.mismatch ? -1 : 1;
+    var d = b.dev - a.dev;
     return d !== 0 ? d : (a.branch < b.branch ? -1 : 1);
   });
 
@@ -721,41 +754,54 @@ function buildBranchApeReconciliation() {
   reconSheet.clearContents();
   reconSheet.clearFormats();
 
-  const header = ["BRANCH",
-                  "DB " + month + " APE", "RAW MTD APE", "DIFF (DB - RAW)"];
+  const header = hasOfficial
+    ? ["BRANCH", "DB " + month + " APE", "RAW MTD APE", "OFFICIAL MTD APE",
+       "DB - OFF", "RAW - OFF", "TALLY"]
+    : ["BRANCH", "DB " + month + " APE", "RAW MTD APE", "DIFF (DB - RAW)"];
+  const nCols = header.length;
   const out = [header];
 
-  var totDb = 0, totRaw = 0;
+  var totDb = 0, totRaw = 0, totOff = 0;
   rows.forEach(function (x) {
-    out.push([x.branch, x.dbApe, x.rawApe, x.diff]);
+    out.push(hasOfficial
+      ? [x.branch, x.dbApe, x.rawApe, x.official, x.dbOff, x.rawOff, x.tally]
+      : [x.branch, x.dbApe, x.rawApe, x.diff]);
     totDb  += x.dbApe;
     totRaw += x.rawApe;
+    totOff += (x.official === "" ? 0 : x.official);
   });
-  out.push(["TOTAL", totDb, totRaw, totDb - totRaw]);
+  out.push(hasOfficial
+    ? ["TOTAL", totDb, totRaw, totOff, totDb - totOff, totRaw - totOff, ""]
+    : ["TOTAL", totDb, totRaw, totDb - totRaw]);
 
-  reconSheet.getRange(1, 1, out.length, header.length).setValues(out);
+  reconSheet.getRange(1, 1, out.length, nCols).setValues(out);
 
-  // Formatting: header, number formats, TOTAL row, and highlight non-zero diffs
+  // Formatting: header, number formats, TOTAL row, highlight rows needing review
   const lastRow = out.length;
-  reconSheet.getRange(1, 1, 1, header.length)
+  const numCols = hasOfficial ? 5 : 3;   // numeric columns start at col 2
+  reconSheet.getRange(1, 1, 1, nCols)
     .setBackground("#1B3A8C").setFontColor("#ffffff").setFontWeight("bold");
-  reconSheet.getRange(2, 2, lastRow - 1, 3).setNumberFormat("#,##0.00");   // APE cols
-  reconSheet.getRange(lastRow, 1, 1, header.length)
-    .setFontWeight("bold").setBackground("#EEF2F7");
+  reconSheet.getRange(2, 2, lastRow - 1, numCols).setNumberFormat("#,##0.00");
+  reconSheet.getRange(lastRow, 1, 1, nCols).setFontWeight("bold").setBackground("#EEF2F7");
 
   for (var k = 0; k < rows.length; k++) {
-    if (Math.round(rows[k].diff * 100) !== 0) {
-      reconSheet.getRange(k + 2, 1, 1, header.length).setBackground("#fde2e1");
+    var bad = hasOfficial ? rows[k].mismatch : (Math.round(rows[k].diff * 100) !== 0);
+    if (bad) {
+      reconSheet.getRange(k + 2, 1, 1, nCols).setBackground("#fde2e1");
+    } else if (hasOfficial && rows[k].tally === "✓ OK") {
+      reconSheet.getRange(k + 2, nCols, 1, 1).setBackground("#dcfce7");   // green TALLY cell
     }
   }
   reconSheet.setFrozenRows(1);
-  reconSheet.autoResizeColumns(1, header.length);
+  reconSheet.autoResizeColumns(1, nCols);
 
-  var mismatches = rows.filter(function (x) { return Math.round(x.diff * 100) !== 0; }).length;
+  var mismatches = rows.filter(function (x) {
+    return hasOfficial ? x.mismatch : (Math.round(x.diff * 100) !== 0);
+  }).length;
   Logger.log("buildBranchApeReconciliation: wrote " + rows.length + " branch row(s) to " +
-    RECON_SHEET + "; " + mismatches + " with a non-zero DIFF. " +
-    "DB total=" + totDb.toFixed(2) + " vs RAW total=" + totRaw.toFixed(2) +
-    " (diff " + (totDb - totRaw).toFixed(2) + ").");
+    RECON_SHEET + (hasOfficial ? "; OFFICIAL validation ON" : "; no OFFICIAL_BRANCH_MTD (DB vs RAW only)") +
+    "; " + mismatches + " need review. DB=" + totDb.toFixed(2) + " RAW=" + totRaw.toFixed(2) +
+    (hasOfficial ? " OFFICIAL=" + totOff.toFixed(2) : "") + ".");
 }
 
 /* =====================================================

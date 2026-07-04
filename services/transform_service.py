@@ -116,16 +116,20 @@ def build_dataframe(table_rows: list, orphan_rows: list, report_date: str) -> pd
     if delisted_codes:
         logger.info(f"Delisted (*) agents detected: {sorted(delisted_codes)}")
 
-    # Deduplicate exact numeric duplicates (same agent + same values)
+    # One row per agent. The same agent is often captured TWICE — once by the
+    # pdfplumber table extractor and once by the orphan-row fallback — and the
+    # two captures usually differ in a trailing column (e.g. NET CC padding),
+    # so drop_duplicates can't collapse them. Summing would therefore DOUBLE the
+    # agent's production (e.g. PACAMALAN 36,000 -> 72,000). Keep the single
+    # richest capture instead: longest AGENT NAME, then most-populated numerics.
     df = df.drop_duplicates(subset=["AGENT CODE"] + numeric_cols)
-
-    # Group by agent code — keep longest name, sum numerics
-    df["_name_len"] = df["AGENT NAME"].str.len()
-    df = df.sort_values("_name_len", ascending=False)
+    df["_name_len"]  = df["AGENT NAME"].str.len()
+    df["_num_score"] = (df[numeric_cols] != 0).sum(axis=1)
+    df = df.sort_values(["_name_len", "_num_score"], ascending=False)
     df = df.groupby("AGENT CODE", as_index=False).agg(
-        {"AGENT NAME": "first", **{c: "sum" for c in numeric_cols}}
+        {"AGENT NAME": "first", **{c: "first" for c in numeric_cols}}
     )
-    df.drop(columns=["_name_len"], errors="ignore", inplace=True)
+    df.drop(columns=["_name_len", "_num_score"], errors="ignore", inplace=True)
 
     # Re-apply the "*" marker to delisted agents (post-grouping, guaranteed)
     if delisted_codes:
@@ -158,12 +162,15 @@ def finalize_consolidated(df: pd.DataFrame) -> pd.DataFrame:
     delisted_codes = set(df.loc[name_stripped.str.endswith("*"), "AGENT CODE"])
     df["AGENT NAME"] = name_stripped.str.replace(r"\s*\*+\s*$", "", regex=True).str.strip()
 
-    df["_name_len"] = df["AGENT NAME"].str.len()
-    df = df.sort_values("_name_len", ascending=False)
+    # One row per agent per report date — take the richest capture, never sum
+    # (as in build_dataframe: summing duplicate captures double-counts an agent).
+    df["_name_len"]  = df["AGENT NAME"].str.len()
+    df["_num_score"] = (df[numeric_cols] != 0).sum(axis=1)
+    df = df.sort_values(["_name_len", "_num_score"], ascending=False)
     df = df.groupby(["AGENT CODE", "REPORT_DATE"], as_index=False).agg(
-        {"AGENT NAME": "first", **{c: "sum" for c in numeric_cols}}
+        {"AGENT NAME": "first", **{c: "first" for c in numeric_cols}}
     )
-    df.drop(columns=["_name_len"], errors="ignore", inplace=True)
+    df.drop(columns=["_name_len", "_num_score"], errors="ignore", inplace=True)
 
     if delisted_codes:
         mask = df["AGENT CODE"].isin(delisted_codes)

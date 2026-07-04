@@ -26,7 +26,7 @@ from connectors.gmail_connector import (
     fetch_latest_messages,
     get_gmail_service,
 )
-from connectors.sheets_connector import read_cell
+from connectors.sheets_connector import read_cell, replace_sheet_values
 from core import config
 from core.logger import get_logger
 from integrations.apps_script import trigger_apps_script
@@ -34,6 +34,11 @@ from services.ai_service import summarize_report_with_ai, validate_and_fix_with_
 from services.ingestion_service import download_latest_reports
 from services.pdf_service import extract_raw_rows, extract_report_date
 from services.prism_service import run_prism_update
+from services.summary_service import (
+    find_consolidated_summary,
+    official_by_db_branch,
+    parse_branch_mtd,
+)
 from services.transform_service import build_dataframe, finalize_consolidated
 from services.zip_service import extract_zip, list_pdfs
 from storage.local_storage import cleanup_directory, save_csv
@@ -232,6 +237,23 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
         if summary:
             logger.info(f"AI Report Summary:\n{summary}")
 
+    # ── Step 4b: Official per-branch MTD from the consolidated summary ────────
+    # The Unit Production Reports email ships a "*Consolidated*" PDF with an
+    # authoritative per-branch subtotal. Parse it as a validation baseline for
+    # BRANCH_APE_RECON (Official vs DB vs RAW). Read-only; skipped if absent.
+    official_by_branch = {}   # DB BRANCH -> {'label','mtd_ape'}
+    summary_pdf = find_consolidated_summary(config.UNIT_DIR)
+    if summary_pdf:
+        official_by_branch = official_by_db_branch(parse_branch_mtd(summary_pdf))
+        logger.info(
+            f"Official summary parsed: {os.path.basename(summary_pdf)} "
+            f"({len(official_by_branch)} LKL branch(es) matched)."
+        )
+        for db_branch, info in official_by_branch.items():
+            logger.info(f"  official MTD {db_branch}: {info['mtd_ape']:,.2f}")
+    else:
+        logger.info("No '*Consolidated*' summary PDF found — skipping official validation.")
+
     # ── DRY RUN: stop here — no Drive upload, no Apps Script, no PRISM ─────────
     if dry_run:
         logger.info("=" * 60)
@@ -252,6 +274,16 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
         client_secret_path=config.CLIENT_SECRET_PATH,
         cred_path=config.DRIVE_CRED_PATH,
     )
+
+    # Publish official branch MTD BEFORE the Apps Script runs, so the recon
+    # (BRANCH_APE_RECON) can read OFFICIAL_BRANCH_MTD in the same cycle. Rows are
+    # keyed by the exact Database BRANCH value for an unambiguous match.
+    if official_by_branch and config.SPREADSHEET_ID:
+        values = [["BRANCH", "OFFICIAL LABEL", "MTD APE"]] + [
+            [db_branch, info["label"], info["mtd_ape"]]
+            for db_branch, info in official_by_branch.items()
+        ]
+        replace_sheet_values(config.SPREADSHEET_ID, "OFFICIAL_BRANCH_MTD", values)
 
     apps_script_ok = trigger_apps_script(config.WEBAPP_URL)
 
