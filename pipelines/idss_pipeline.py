@@ -265,8 +265,8 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
         logger.info("=" * 60)
         return
 
-    # ── Step 5: CLOUD — Upload to Drive & Trigger Apps Script ─────────────────
-    logger.info("[5/5] Uploading to Google Drive and triggering Apps Script...")
+    # ── Step 5: CLOUD — Upload to Drive & trigger Apps Script (ingest phase) ──
+    logger.info("[5/7] Uploading to Google Drive and triggering Apps Script (ingest)...")
 
     upload_file(
         local_path=csv_path,
@@ -285,14 +285,19 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
         ]
         replace_sheet_values(config.SPREADSHEET_ID, "OFFICIAL_BRANCH_MTD", values)
 
-    apps_script_ok = trigger_apps_script(config.WEBAPP_URL)
+    # "ingest" phase only: refresh CLEANED_RAW, queue delisted agents, append
+    # UNKNOWN agents + build PENDING_PRISM_UPDATE. Deliberately does NOT freeze
+    # month values, rebuild BRANCH_APE_RECON, or send the summary email yet —
+    # those happen in the "finalize" phase below, AFTER PRISM enrichment, so
+    # they reflect enriched data instead of running one cycle stale.
+    ingest_ok = trigger_apps_script(config.WEBAPP_URL, phase="ingest")
 
     # ── Step 6: PRISM — Enrich new agents ────────────────────────────────────
-    # The Apps Script (step 5) creates PENDING_PRISM_UPDATE with any new agents
+    # The ingest phase above creates PENDING_PRISM_UPDATE with any new agents
     # flagged BRANCH = FOR_DB_UPDATE. We now fetch their details from Prism and
     # write them back to Database 2026.
-    if apps_script_ok and config.SPREADSHEET_ID and config.PRISM_USERNAME and config.PRISM_PASSWORD:
-        logger.info("[6/6] Running PRISM agent enrichment...")
+    if ingest_ok and config.SPREADSHEET_ID and config.PRISM_USERNAME and config.PRISM_PASSWORD:
+        logger.info("[6/7] Running PRISM agent enrichment...")
         prism_result = run_prism_update(
             spreadsheet_id=config.SPREADSHEET_ID,
             prism_username=config.PRISM_USERNAME,
@@ -320,13 +325,26 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
                 )
             )
     else:
-        if not apps_script_ok:
-            logger.warning("[6/6] Skipping PRISM enrichment — Apps Script trigger failed.")
+        if not ingest_ok:
+            logger.warning("[6/7] Skipping PRISM enrichment — Apps Script ingest phase failed.")
         else:
             logger.info(
-                "[6/6] Skipping PRISM enrichment — "
+                "[6/7] Skipping PRISM enrichment — "
                 "SPREADSHEET_ID / PRISM_USERNAME / PRISM_PASSWORD not configured."
             )
+
+    # ── Step 7: CLOUD — Trigger Apps Script (finalize phase) ──────────────────
+    # Freezes month values, rebuilds BRANCH_APE_RECON, and sends the branch
+    # summary email — using whatever Database 2026 state exists NOW, i.e.
+    # including PRISM enrichment if it ran above. Runs even if PRISM enrichment
+    # itself was skipped/unconfigured (finalize just uses current data); only
+    # skipped if the ingest phase itself failed, since finalize depends on
+    # CLEANED_RAW/Database 2026 being in the state ingest just put them in.
+    if ingest_ok:
+        logger.info("[7/7] Finalizing: freezing values, rebuilding recon, sending summary email...")
+        trigger_apps_script(config.WEBAPP_URL, phase="finalize")
+    else:
+        logger.warning("[7/7] Skipping finalize — Apps Script ingest phase failed.")
 
     # Clean up staging directories
     for directory in (config.BRANCH_DIR, config.UNIT_DIR):

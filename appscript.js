@@ -5,22 +5,60 @@
 //           (PENDING_TERMINATION_CHECK) instead of being deleted.
 //           Deletion happens only after PRISM confirms termination,
 //           via scripts/audit_terminated.py + scripts/delete_terminated.py.
+//  Fixed 2026-08-21: appendUnknownAgentsToDatabase() used to overwrite
+//           PENDING_PRISM_UPDATE with only the current run's new agents,
+//           silently dropping any agent still FOR_DB_UPDATE from an
+//           earlier, not-yet-enriched run. Now always rebuilds the queue
+//           from Database 2026's full FOR_DB_UPDATE set. See that
+//           function's STEP 3b comment for detail.
 // ============================================================
 
 function doPost(e) {
-  processAndFreezeProductionData();
+  // ?phase=ingest   → updateUnitColumnFromDatabase, queueDelistedAgents, appendUnknownAgentsToDatabase
+  // ?phase=finalize → freezeCurrentMonthValues, freezeMonthlyRecCount, buildBranchApeReconciliation, sendBranchSummaryEmail
+  // (no phase / anything else) → the full legacy chain, for manual/back-compat calls
+  //
+  // Split 2026-08-21: the Python pipeline calls "ingest" before PRISM enrichment
+  // (PRISM reads the PENDING_PRISM_UPDATE queue "ingest" builds) and "finalize"
+  // after PRISM finishes, so the frozen REC counts, BRANCH_APE_RECON, and the
+  // branch summary email all reflect PRISM-enriched Database 2026 data instead
+  // of running one cycle stale. See pipelines/idss_pipeline.py.
+  const phase = (e && e.parameter && e.parameter.phase) || "";
+
+  if (phase === "ingest") {
+    processIngestPhase();
+  } else if (phase === "finalize") {
+    processFinalizePhase();
+  } else {
+    processAndFreezeProductionData();
+  }
+
   return ContentService.createTextOutput("Database updated successfully");
 }
 
-function processAndFreezeProductionData() {
-  Logger.log("Starting full process...");
+function processIngestPhase() {
+  Logger.log("Starting ingest phase...");
   updateUnitColumnFromDatabase();
   queueDelistedAgents();           // queue agents marked "*" for PRISM verification (NON-destructive)
   appendUnknownAgentsToDatabase();
+  Logger.log("Ingest phase complete.");
+}
+
+function processFinalizePhase() {
+  Logger.log("Starting finalize phase...");
   freezeCurrentMonthValues();
   freezeMonthlyRecCount();
   buildBranchApeReconciliation();  // reconcile Database <MONTH> APE vs CLEANED_RAW MTD APE per branch
   sendBranchSummaryEmail();
+  Logger.log("Finalize phase complete.");
+}
+
+// Kept for manual runs from the Apps Script editor (Run button) and as the
+// no-phase-specified fallback — runs the full chain in one shot, same as before.
+function processAndFreezeProductionData() {
+  Logger.log("Starting full process...");
+  processIngestPhase();
+  processFinalizePhase();
   Logger.log("All steps completed.");
 }
 
@@ -290,7 +328,7 @@ function appendUnknownAgentsToDatabase() {
     : "Scanned bottom-to-top: no UNKNOWN rows found — checking for pending FOR_DB_UPDATE agents."
   );
 
-  // --- STEP 3: Insert into Database ---
+  // --- STEP 3: Insert new UNKNOWN agents into Database ---
   if (rowsToInsert.length > 0) {
     function getLastFilledRow(sheet, col) {
       const values = sheet.getRange(2, col + 1, sheet.getMaxRows() - 1).getValues();
@@ -307,99 +345,75 @@ function appendUnknownAgentsToDatabase() {
       .setValues(rowsToInsert);
 
     Logger.log(`Inserted ${rowsToInsert.length} UNKNOWN agents with BRANCH="FOR_DB_UPDATE"`);
-
-    // --- STEP 3b: Queue new agents in PENDING_PRISM_UPDATE ---
-    // This sheet is read by the Claude in Chrome workflow to know
-    // which agents still need their details fetched from Prism.
-    let pendingSheet = ss.getSheetByName("PENDING_PRISM_UPDATE");
-    if (!pendingSheet) {
-      pendingSheet = ss.insertSheet("PENDING_PRISM_UPDATE");
-    }
-    pendingSheet.clearContents();
-
-    // Header row
-    pendingSheet.getRange(1, 1, 1, 3).setValues([
-      ["AGENT CODE", "AGENT NAME", "STATUS"]
-    ]);
-
-    // Pending agent rows — STATUS starts as "PENDING"
-    const pendingRows = rowsToInsert.map(r => [
-      r[agentCodeCol],
-      r[agentNameCol],
-      "PENDING"
-    ]);
-    pendingSheet.getRange(2, 1, pendingRows.length, 3).setValues(pendingRows);
-
-    // Style the header for visibility
-    pendingSheet.getRange(1, 1, 1, 3)
-      .setBackground("#c9000a")
-      .setFontColor("#ffffff")
-      .setFontWeight("bold");
-
-    Logger.log(`Queued ${pendingRows.length} agents in PENDING_PRISM_UPDATE`);
-
   } else {
     Logger.log("No new UNKNOWN agents to insert.");
-
-    // Even with no new agents, we may need to REBUILD the pending queue.
-    // Scenario: a previous run added agents with BRANCH="FOR_DB_UPDATE" but
-    // PENDING_PRISM_UPDATE was cleared before PRISM automation finished.
-    const pendingSheet = ss.getSheetByName("PENDING_PRISM_UPDATE");
-
-    // Check whether any PENDING rows already exist in the queue
-    let hasPending = false;
-    if (pendingSheet) {
-      const pendingData = pendingSheet.getDataRange().getValues();
-      hasPending = pendingData.slice(1).some(r => String(r[2]).trim() === "PENDING");
-    }
-
-    if (hasPending) {
-      // PRISM automation is still running — leave the sheet alone
-      Logger.log("PENDING_PRISM_UPDATE has unprocessed agents — skipping clear.");
-    } else {
-      // No active pending rows — check Database for agents still tagged FOR_DB_UPDATE.
-      // Exclude any agent whose name in CLEANED_RAW ends with * (delisted).
-      const delistedInRaw = new Set(
-        rawData.slice(1)
-          .filter(r => /\*\s*$/.test(String(r[2]).trim()))
-          .map(r => String(r[1]).trim())
-          .filter(Boolean)
-      );
-      const forUpdateAgents = dbData.slice(1).filter(r => {
-        const branch = String(r[unitColInDB]).trim();
-        const code   = String(r[agentCodeCol]).trim();
-        return branch === "FOR_DB_UPDATE" && !delistedInRaw.has(code);
-      });
-
-      if (forUpdateAgents.length > 0) {
-        // Rebuild PENDING_PRISM_UPDATE so PRISM automation can pick them up
-        const sheet = pendingSheet || ss.insertSheet("PENDING_PRISM_UPDATE");
-        sheet.clearContents();
-
-        sheet.getRange(1, 1, 1, 3).setValues([["AGENT CODE", "AGENT NAME", "STATUS"]]);
-
-        const pendingRows = forUpdateAgents.map(r => [
-          r[agentCodeCol],
-          r[agentNameCol],
-          "PENDING"
-        ]);
-        sheet.getRange(2, 1, pendingRows.length, 3).setValues(pendingRows);
-
-        sheet.getRange(1, 1, 1, 3)
-          .setBackground("#c9000a")
-          .setFontColor("#ffffff")
-          .setFontWeight("bold");
-
-        Logger.log(`Rebuilt PENDING_PRISM_UPDATE with ${pendingRows.length} FOR_DB_UPDATE agent(s).`);
-      } else {
-        // No FOR_DB_UPDATE agents and no pending rows — safe to clear any stale sheet
-        if (pendingSheet) {
-          pendingSheet.clearContents();
-          Logger.log("Cleared completed PENDING_PRISM_UPDATE sheet (all done, nothing pending).");
-        }
-      }
-    }
   }
+
+  /* =====================================================
+     STEP 3b: Rebuild PENDING_PRISM_UPDATE from the CURRENT,
+     COMPLETE set of FOR_DB_UPDATE agents in Database 2026.
+
+     This is always a full rebuild from Database 2026's BRANCH
+     column — never an incremental append, and never scoped to
+     only this run's newly-inserted agents. Database 2026's
+     BRANCH value is the single source of truth for "still needs
+     PRISM enrichment"; re-deriving the queue from it every run
+     is simpler AND correct, whereas the previous behavior
+     (overwrite the queue with only rowsToInsert when new agents
+     were found this run) silently dropped any agent still
+     FOR_DB_UPDATE from an earlier run whose enrichment hadn't
+     completed yet — every subsequent run's overwrite erased them
+     from the queue with no path back, since run_prism_update()
+     (services/prism_service.py) only ever reads this sheet, never
+     cross-checks Database 2026 directly. Fixed 2026-08-21 — see
+     git history for the incident (agents stuck FOR_DB_UPDATE
+     indefinitely, e.g. GALVAN 70193500 / VINUYA 70193790).
+
+     Once PRISM enrichment sets a real BRANCH for an agent, they
+     stop matching this filter and naturally drop out of the next
+     rebuild — no DONE/CHECKED bookkeeping needed in this sheet.
+
+     Excludes agents whose name in CLEANED_RAW currently ends with
+     * (delisted candidates) — those belong to
+     PENDING_TERMINATION_CHECK instead of PRISM enrichment. Note:
+     this means an agent who is BOTH newly-unenriched AND
+     currently starred won't get PRISM-enriched until they stop
+     being starred in a later report — a known, narrower edge
+     case, not fixed here.
+  ===================================================== */
+  const delistedInRaw = new Set(
+    rawData.slice(1)
+      .filter(r => /\*\s*$/.test(String(r[2]).trim()))
+      .map(r => String(r[1]).trim())
+      .filter(Boolean)
+  );
+
+  // Re-read Database 2026 if we just inserted rows, so the rebuild sees them.
+  const dbDataNow = rowsToInsert.length > 0 ? dbSheet.getDataRange().getValues() : dbData;
+
+  const forUpdateAgents = dbDataNow.slice(1).filter(r => {
+    const branch = String(r[unitColInDB]).trim();
+    const code   = String(r[agentCodeCol]).trim();
+    return branch === "FOR_DB_UPDATE" && !delistedInRaw.has(code);
+  });
+
+  let pendingSheet = ss.getSheetByName("PENDING_PRISM_UPDATE");
+  if (!pendingSheet) pendingSheet = ss.insertSheet("PENDING_PRISM_UPDATE");
+  pendingSheet.clearContents();
+  pendingSheet.getRange(1, 1, 1, 3).setValues([["AGENT CODE", "AGENT NAME", "STATUS"]]);
+
+  if (forUpdateAgents.length > 0) {
+    const pendingRows = forUpdateAgents.map(r => [r[agentCodeCol], r[agentNameCol], "PENDING"]);
+    pendingSheet.getRange(2, 1, pendingRows.length, 3).setValues(pendingRows);
+  }
+
+  pendingSheet.getRange(1, 1, 1, 3)
+    .setBackground("#c9000a")
+    .setFontColor("#ffffff")
+    .setFontWeight("bold");
+
+  Logger.log(`Rebuilt PENDING_PRISM_UPDATE with ${forUpdateAgents.length} FOR_DB_UPDATE agent(s) `
+    + `(source of truth: Database 2026 BRANCH column).`);
 
   // --- STEP 4: Batch update CLEANED_RAW ---
   if (rowsToMark.length > 0) {
@@ -893,6 +907,27 @@ function sendBranchSummaryEmail() {
     totals.active   += s.active;
   });
 
+  // ── Design tokens ────────────────────────────────────────────────────────────
+  // Kept: brand navy + the traffic-light semantic trio (unchanged meaning/hexes).
+  // Added: a tonal deep-navy (replaces an unrelated blue on the YTD card) and a
+  // refined green, both derived from the same hue families rather than picked
+  // arbitrarily. Font stack is the single highest-leverage "modern" lever
+  // available in HTML email — system fonts render natively in Apple Mail,
+  // Gmail web/app, and Outlook on Mac/Win11, with Arial as a safe fallback
+  // everywhere else. Google Fonts / @font-face are deliberately NOT used here:
+  // most inboxes (Gmail proxy in particular) strip <link>/@import, so a
+  // webfont would silently fail rather than degrade gracefully.
+  const NAVY      = "#1B3A8C";
+  const NAVY_DEEP = "#12245C";
+  const INK       = "#0F1729";
+  const SLATE     = "#5B6B82";
+  const GREEN     = "#0F9D68";
+  const LINE      = "#E2E7F0";
+  const SURFACE   = "#FFFFFF";
+  const PAGE_BG   = "#EEF1F7";
+  const ROW_ALT   = "#F6F8FC";
+  const FONT = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif";
+
   // ── Formatters ──────────────────────────────────────────────────────────────
   const reportYear  = Utilities.formatDate(rawDate, tz, "yyyy");
 
@@ -903,54 +938,57 @@ function sendBranchSummaryEmail() {
     return manpower > 0 ? ((active / manpower) * 100).toFixed(1) + "%" : "&mdash;";
   };
   const ratioColor = function(r) {
-    return r >= 50 ? "#16a34a" : r >= 30 ? "#d97706" : "#dc2626";
+    return r >= 50 ? GREEN : r >= 30 ? "#D97706" : "#DC2626";
   };
   // Activity % shown as a colored dot + number (no fill pill — cleaner/professional)
   const ratioBadge = function(active, manpower) {
-    if (manpower === 0) return '<span style="color:#9ca3af;">&mdash;</span>';
+    if (manpower === 0) return '<span style="font-family:' + FONT + ';color:#9CA6B5;">&mdash;</span>';
     const r   = (active / manpower) * 100;
     const col = ratioColor(r);
     return '<table cellpadding="0" cellspacing="0" style="margin:0 auto;"><tr>' +
       '<td style="padding-right:5px;vertical-align:middle;">' +
-        '<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:' + col + ';"></span>' +
+        '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background-color:' + col + ';"></span>' +
       '</td>' +
       '<td style="vertical-align:middle;">' +
-        '<span style="font-size:13px;font-weight:700;color:' + col + ';">' + r.toFixed(1) + '%</span>' +
+        '<span style="font-family:' + FONT + ';font-size:13px;font-weight:700;color:' + col + ';font-variant-numeric:tabular-nums;">' + r.toFixed(1) + '%</span>' +
       '</td>' +
     '</tr></table>';
   };
-  // Rank badge: gold / silver / bronze / outlined grey
+  // Rank badge: gold / silver / bronze / outlined slate — medal colors are their
+  // own semantic (1st/2nd/3rd), kept as-is rather than pulled into the palette.
   const rankBadge = function(i) {
-    if (i === 0) return '<span style="display:inline-block;width:28px;height:28px;border-radius:50%;background:#F59E0B;color:#fff;font-size:12px;font-weight:800;text-align:center;line-height:28px;">1</span>';
-    if (i === 1) return '<span style="display:inline-block;width:28px;height:28px;border-radius:50%;background:#94A3B8;color:#fff;font-size:12px;font-weight:800;text-align:center;line-height:28px;">2</span>';
-    if (i === 2) return '<span style="display:inline-block;width:28px;height:28px;border-radius:50%;background:#B45309;color:#fff;font-size:12px;font-weight:800;text-align:center;line-height:28px;">3</span>';
-    return '<span style="display:inline-block;width:28px;height:28px;border-radius:50%;border:2px solid #CBD5E1;color:#64748B;font-size:12px;font-weight:700;text-align:center;line-height:24px;">' + (i + 1) + '</span>';
+    if (i === 0) return '<span style="font-family:' + FONT + ';display:inline-block;width:26px;height:26px;border-radius:50%;background-color:#F59E0B;color:#fff;font-size:12px;font-weight:800;text-align:center;line-height:26px;">1</span>';
+    if (i === 1) return '<span style="font-family:' + FONT + ';display:inline-block;width:26px;height:26px;border-radius:50%;background-color:#94A3B8;color:#fff;font-size:12px;font-weight:800;text-align:center;line-height:26px;">2</span>';
+    if (i === 2) return '<span style="font-family:' + FONT + ';display:inline-block;width:26px;height:26px;border-radius:50%;background-color:#B45309;color:#fff;font-size:12px;font-weight:800;text-align:center;line-height:26px;">3</span>';
+    return '<span style="font-family:' + FONT + ';display:inline-block;width:26px;height:26px;border-radius:50%;border:1.5px solid ' + LINE + ';color:' + SLATE + ';font-size:12px;font-weight:700;text-align:center;line-height:23px;">' + (i + 1) + '</span>';
   };
 
   // ── KPI Cards ───────────────────────────────────────────────────────────────
-  // 2×2 table — no CSS transforms needed, works in all email clients on mobile
-  const kpiCard = function(label, valueHtml, accentColor) {
-    return '<td width="50%" style="padding:4px;">' +
-      '<div style="background:#ffffff;border-top:3px solid ' + accentColor + ';border-radius:6px;' +
-      'padding:12px 14px;border:1px solid #e2e8f0;border-top-width:3px;">' +
-        '<div style="font-size:9px;font-weight:700;letter-spacing:0.8px;color:#94A3B8;' +
-        'text-transform:uppercase;margin-bottom:8px;white-space:nowrap;">' + label + '</div>' +
-        '<div style="font-size:18px;font-weight:800;color:#0f172a;line-height:1;">' + valueHtml + '</div>' +
+  // Color lives on the number itself, not a decorative rail on the card edge —
+  // ties the accent directly to the metric it's reporting instead of just
+  // dressing up the container. 2×2 table: no CSS transforms needed, works in
+  // every email client on mobile.
+  const kpiCard = function(label, value, accentColor) {
+    return '<td width="50%" style="padding:6px;">' +
+      '<div style="background-color:' + SURFACE + ';border:1px solid ' + LINE + ';border-radius:10px;padding:16px 16px 14px;">' +
+        '<div style="font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.6px;color:' + SLATE + ';' +
+        'text-transform:uppercase;margin-bottom:10px;white-space:nowrap;">' + label + '</div>' +
+        '<div style="font-family:' + FONT + ';font-size:21px;font-weight:800;color:' + accentColor + ';line-height:1;font-variant-numeric:tabular-nums;">' + value + '</div>' +
       '</div></td>';
   };
 
-  const overallR     = totals.manpower > 0 ? (totals.active / totals.manpower) * 100 : 0;
-  const ratioDisplay = '<span style="color:' + ratioColor(overallR) + ';">' + pct(totals.active, totals.manpower) + '</span>';
+  const overallR    = totals.manpower > 0 ? (totals.active / totals.manpower) * 100 : 0;
+  const ratioAccent = ratioColor(overallR);
 
   const kpiRow =
     '<table width="100%" cellpadding="0" cellspacing="0">' +
     '<tr>' +
-      kpiCard("Total MTD APE",     peso(totals.mtdApe),                 "#1B3A8C") +
-      kpiCard("Total YTD APE",     peso(totals.ytdApe),                 "#2563EB") +
+      kpiCard("Total MTD APE",     peso(totals.mtdApe),                 NAVY) +
+      kpiCard("Total YTD APE",     peso(totals.ytdApe),                 NAVY_DEEP) +
     '</tr>' +
     '<tr>' +
-      kpiCard(month + " Recruits", String(Math.round(totals.recruits)), "#059669") +
-      kpiCard("Activity Ratio",    ratioDisplay,                        "#7C3AED") +
+      kpiCard(month + " Recruits", String(Math.round(totals.recruits)), GREEN) +
+      kpiCard("Activity Ratio",    pct(totals.active, totals.manpower), ratioAccent) +
     '</tr>' +
     '</table>';
 
@@ -962,85 +1000,82 @@ function sendBranchSummaryEmail() {
   branches.forEach(function(b, i) {
     const s     = stats[b];
     const barW  = Math.round((s.mtdApe / maxMtdApe) * BAR_PX);
-    const rowBg = i % 2 === 0 ? "#ffffff" : "#f8fafc";
+    const rowBg = i % 2 === 0 ? SURFACE : ROW_ALT;
 
     const barHtml = barW > 0
-      ? '<td width="' + barW + '" height="5" bgcolor="#1B3A8C" style="font-size:0;border-radius:3px 0 0 3px;"> </td>' +
-        '<td width="' + (BAR_PX - barW) + '" height="5" bgcolor="#e2e8f0" style="font-size:0;border-radius:0 3px 3px 0;"> </td>'
-      : '<td width="' + BAR_PX + '" height="5" bgcolor="#e2e8f0" style="font-size:0;border-radius:3px;"> </td>';
+      ? '<td width="' + barW + '" height="5" bgcolor="' + NAVY + '" style="font-size:0;border-radius:3px 0 0 3px;"> </td>' +
+        '<td width="' + (BAR_PX - barW) + '" height="5" bgcolor="' + LINE + '" style="font-size:0;border-radius:0 3px 3px 0;"> </td>'
+      : '<td width="' + BAR_PX + '" height="5" bgcolor="' + LINE + '" style="font-size:0;border-radius:3px;"> </td>';
 
     rows +=
-      '<tr style="background:' + rowBg + ';">' +
+      '<tr style="background-color:' + rowBg + ';">' +
       // Rank
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;text-align:center;white-space:nowrap;">' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';text-align:center;white-space:nowrap;">' +
         rankBadge(i) +
       '</td>' +
       // Branch name
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;">' +
-        '<span style="font-size:14px;font-weight:700;color:#0f172a;">' + b + '</span>' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';">' +
+        '<span style="font-family:' + FONT + ';font-size:14px;font-weight:700;color:' + INK + ';">' + b + '</span>' +
       '</td>' +
       // MTD APE + inline bar
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;width:170px;">' +
-        '<div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:7px;">' + peso(s.mtdApe) + '</div>' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';width:170px;">' +
+        '<div style="font-family:' + FONT + ';font-size:14px;font-weight:700;color:' + INK + ';margin-bottom:7px;font-variant-numeric:tabular-nums;">' + peso(s.mtdApe) + '</div>' +
         '<table cellpadding="0" cellspacing="0"><tr>' + barHtml + '</tr></table>' +
       '</td>' +
       // YTD APE
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;text-align:right;font-size:13px;font-weight:500;color:#475569;white-space:nowrap;">' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';text-align:right;font-family:' + FONT + ';font-size:13px;font-weight:500;color:' + SLATE + ';white-space:nowrap;font-variant-numeric:tabular-nums;">' +
         peso(s.ytdApe) +
       '</td>' +
       // Recruits — clean bold number, no pill
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;text-align:center;font-size:14px;font-weight:800;color:#1d4ed8;">' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';text-align:center;font-family:' + FONT + ';font-size:14px;font-weight:800;color:' + NAVY_DEEP + ';">' +
         Math.round(s.recruits) +
       '</td>' +
       // Manpower
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;text-align:center;">' +
-        '<span style="font-size:14px;font-weight:600;color:#0f172a;">' + s.manpower + '</span>' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';text-align:center;">' +
+        '<span style="font-family:' + FONT + ';font-size:14px;font-weight:600;color:' + INK + ';">' + s.manpower + '</span>' +
       '</td>' +
       // Active
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;text-align:center;">' +
-        '<span style="font-size:14px;font-weight:700;color:#0f172a;">' + s.active + '</span>' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';text-align:center;">' +
+        '<span style="font-family:' + FONT + ';font-size:14px;font-weight:700;color:' + INK + ';">' + s.active + '</span>' +
       '</td>' +
       // Activity %
-      '<td style="padding:12px 10px;border-bottom:1px solid #f1f5f9;text-align:center;">' +
+      '<td style="padding:13px 10px;border-bottom:1px solid ' + LINE + ';text-align:center;">' +
         ratioBadge(s.active, s.manpower) +
       '</td>' +
       '</tr>';
   });
 
-  // Totals row
+  // Totals row — a soft tinted band instead of a heavy rule, reads as a
+  // summary rather than a hard cutoff.
   const totalRow =
-    '<tr style="background:#fafbfc;">' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;"></td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;">' +
-      '<span style="font-size:12px;font-weight:800;color:#475569;text-transform:uppercase;letter-spacing:0.8px;">All Branches</span>' +
+    '<tr style="background-color:' + PAGE_BG + ';">' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';"></td>' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';">' +
+      '<span style="font-family:' + FONT + ';font-size:12px;font-weight:800;color:' + SLATE + ';text-transform:uppercase;letter-spacing:0.6px;">All Branches</span>' +
     '</td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;">' +
-      '<div style="font-size:14px;font-weight:800;color:#1B3A8C;">' + peso(totals.mtdApe) + '</div>' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';">' +
+      '<div style="font-family:' + FONT + ';font-size:14px;font-weight:800;color:' + NAVY + ';font-variant-numeric:tabular-nums;">' + peso(totals.mtdApe) + '</div>' +
     '</td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;text-align:right;font-size:13px;font-weight:800;color:#475569;white-space:nowrap;">' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';text-align:right;font-family:' + FONT + ';font-size:13px;font-weight:800;color:' + SLATE + ';white-space:nowrap;font-variant-numeric:tabular-nums;">' +
       peso(totals.ytdApe) +
     '</td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;text-align:center;font-size:14px;font-weight:800;color:#1d4ed8;">' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';text-align:center;font-family:' + FONT + ';font-size:14px;font-weight:800;color:' + NAVY_DEEP + ';">' +
       Math.round(totals.recruits) +
     '</td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;text-align:center;">' +
-      '<span style="font-size:14px;font-weight:800;color:#0f172a;">' + totals.manpower + '</span>' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';text-align:center;">' +
+      '<span style="font-family:' + FONT + ';font-size:14px;font-weight:800;color:' + INK + ';">' + totals.manpower + '</span>' +
     '</td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;text-align:center;">' +
-      '<span style="font-size:14px;font-weight:800;color:#0f172a;">' + totals.active + '</span>' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';text-align:center;">' +
+      '<span style="font-family:' + FONT + ';font-size:14px;font-weight:800;color:' + INK + ';">' + totals.active + '</span>' +
     '</td>' +
-    '<td style="padding:12px 10px;border-top:2px solid #1B3A8C;text-align:center;">' +
+    '<td style="padding:13px 10px;border-top:1px solid ' + LINE + ';text-align:center;">' +
       ratioBadge(totals.active, totals.manpower) +
     '</td>' +
     '</tr>';
 
   // ── Full HTML ────────────────────────────────────────────────────────────────
   const html =
-    // Media queries: supported by Gmail iOS/Android app, Apple Mail, Samsung Mail.
-    // .kc  = KPI card cells → 2×2 grid on mobile
     // .ew  = outer wrapper  → tighter padding on mobile
-    // .hd  = header inner   → less padding on mobile
-    // .rdp = report-date pill column → hidden on mobile (saves header space)
     // .kw  = KPI band       → tighter padding on mobile
     // .rp  = rankings panel → tighter padding on mobile
     // .bt  = branch table   → smaller font/padding on mobile
@@ -1048,69 +1083,48 @@ function sendBranchSummaryEmail() {
     '<style>' +
     '@media only screen and (max-width:600px){' +
     '.ew{padding:14px 6px!important}' +
-    '.hd{padding:18px 14px 14px!important}' +
-    '.rdp{display:none!important}' +
     '.kw{padding:14px 10px!important}' +
-    '.rp{padding:16px 10px 18px!important}' +
+    '.rp{padding:18px 10px 4px!important}' +
     '.bt th{padding:8px 4px!important;font-size:9px!important}' +
     '.bt td{padding:8px 4px!important;font-size:11px!important}' +
-    '.ft{padding:12px 14px!important}' +
+    '.ft{padding:14px 16px!important}' +
     '.ttl{font-size:19px!important}' +
     '}' +
     '</style>' +
 
-    '<div class="ew" style="background:#E9EEF4;padding:28px 16px;font-family:Arial,Helvetica,sans-serif;">' +
+    '<div class="ew" style="background-color:' + PAGE_BG + ';padding:28px 16px;font-family:' + FONT + ';">' +
     '<div style="max-width:680px;margin:0 auto;">' +
 
-    // ── Header ──
-    '<div style="background:#1B3A8C;border-radius:10px 10px 0 0;padding:0;">' +
-      '<div style="background:rgba(255,255,255,0.12);height:4px;border-radius:10px 10px 0 0;"></div>' +
-      '<div class="hd" style="padding:26px 32px 24px;">' +
-        '<table width="100%" cellpadding="0" cellspacing="0"><tr>' +
-          '<td style="vertical-align:top;">' +
-            '<div style="font-size:10px;font-weight:700;letter-spacing:2.5px;' +
-            'color:rgba(255,255,255,0.45);text-transform:uppercase;margin-bottom:6px;">Pru Life UK</div>' +
-            '<div class="ttl" style="font-size:24px;font-weight:800;color:#ffffff;line-height:1.15;margin-bottom:6px;">' +
-              'Branch Production Summary' +
-            '</div>' +
-            '<div style="font-size:12px;font-weight:600;color:rgba(255,255,255,0.7);margin-bottom:2px;">' +
-              'Lazurite Keystone Life Area' +
-            '</div>' +
-            // Report date shown inline on mobile (pill is hidden)
-            '<div style="font-size:11px;font-weight:600;color:rgba(255,255,255,0.6);margin-top:8px;">' +
-              reportDateLabel +
-            '</div>' +
-          '</td>' +
-          '<td class="rdp" style="vertical-align:middle;text-align:right;padding-left:20px;">' +
-            '<table cellpadding="0" cellspacing="0" style="margin-left:auto;">' +
-              '<tr><td style="background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.2);' +
-              'border-radius:8px;padding:10px 16px;text-align:center;white-space:nowrap;">' +
-                '<div style="font-size:9px;font-weight:700;letter-spacing:1.5px;' +
-                'color:rgba(255,255,255,0.55);text-transform:uppercase;margin-bottom:4px;">Report Date</div>' +
-                '<div style="font-size:13px;font-weight:700;color:#ffffff;">' + reportDateLabel + '</div>' +
-              '</td></tr>' +
-            '</table>' +
-          '</td>' +
-        '</tr></table>' +
+    // ── Header — tonal navy (solid color as the real base layer; the gradient
+    // is a progressive enhancement clients without support just won't show) ──
+    '<div style="background-color:' + NAVY + ';background-image:linear-gradient(135deg,' + NAVY + ' 0%,' + NAVY_DEEP + ' 100%);border-radius:14px 14px 0 0;padding:28px 32px;">' +
+      '<div style="font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:2px;color:rgba(255,255,255,0.55);text-transform:uppercase;margin-bottom:8px;">' +
+        'Pru Life UK &middot; Lazurite Keystone Life Area' +
+      '</div>' +
+      '<div class="ttl" style="font-family:' + FONT + ';font-size:24px;font-weight:800;color:#ffffff;line-height:1.2;letter-spacing:-0.3px;margin-bottom:6px;">' +
+        'Branch Production Summary' +
+      '</div>' +
+      '<div style="font-family:' + FONT + ';font-size:13px;font-weight:500;color:rgba(255,255,255,0.78);">' +
+        reportDateLabel +
       '</div>' +
     '</div>' +
 
     // ── KPI Cards ──
-    '<div class="kw" style="background:#EEF2F7;padding:20px 24px;border-left:1px solid #d1d9e0;border-right:1px solid #d1d9e0;">' +
+    '<div class="kw" style="background-color:' + PAGE_BG + ';padding:20px 24px;border-left:1px solid ' + LINE + ';border-right:1px solid ' + LINE + ';">' +
       kpiRow +
     '</div>' +
 
     // ── Rankings Table ──
-    '<div class="rp" style="background:#ffffff;padding:24px 28px 28px;' +
-    'border-left:1px solid #d1d9e0;border-right:1px solid #d1d9e0;">' +
+    '<div class="rp" style="background-color:' + SURFACE + ';padding:26px 28px 28px;' +
+    'border-left:1px solid ' + LINE + ';border-right:1px solid ' + LINE + ';">' +
 
-      '<table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:16px;"><tr>' +
+      '<table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:18px;"><tr>' +
         '<td style="vertical-align:middle;">' +
-          '<span style="font-size:11px;font-weight:800;letter-spacing:1.5px;' +
-          'color:#64748b;text-transform:uppercase;">Branch Performance Rankings</span>' +
+          '<span style="font-family:' + FONT + ';font-size:11px;font-weight:800;letter-spacing:1.2px;' +
+          'color:' + INK + ';text-transform:uppercase;">Branch Performance Rankings</span>' +
         '</td>' +
         '<td style="text-align:right;vertical-align:middle;">' +
-          '<span style="font-size:11px;color:#94a3b8;font-style:italic;">Ranked by MTD APE &nbsp;&mdash;&nbsp; ' + month + ' ' + reportYear + '</span>' +
+          '<span style="font-family:' + FONT + ';font-size:12px;color:' + SLATE + ';">' + month + ' ' + reportYear + ' &middot; ranked by MTD APE</span>' +
         '</td>' +
       '</tr></table>' +
 
@@ -1118,15 +1132,15 @@ function sendBranchSummaryEmail() {
       '<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
       '<table class="bt" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;min-width:540px;">' +
         '<thead>' +
-          '<tr style="border-bottom:2px solid #e2e8f0;">' +
-            '<th width="44"  style="padding:10px 10px;text-align:center;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;white-space:nowrap;">#</th>' +
-            '<th width="110" style="padding:10px 10px;text-align:left;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;">Branch</th>' +
-            '<th width="158" style="padding:10px 10px;text-align:left;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;">MTD APE</th>' +
-            '<th width="108" style="padding:10px 10px;text-align:right;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;white-space:nowrap;">YTD APE</th>' +
-            '<th width="54"  style="padding:10px 10px;text-align:center;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;white-space:nowrap;">REC</th>' +
-            '<th width="76"  style="padding:10px 10px;text-align:center;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;white-space:nowrap;">Manpower</th>' +
-            '<th width="62"  style="padding:10px 10px;text-align:center;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;white-space:nowrap;">Active</th>' +
-            '<th width="68"  style="padding:10px 10px;text-align:center;font-size:10px;font-weight:700;letter-spacing:0.5px;color:#64748b;text-transform:uppercase;white-space:nowrap;">Activity</th>' +
+          '<tr style="border-bottom:1px solid ' + LINE + ';">' +
+            '<th width="44"  style="padding:10px 10px;text-align:center;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;white-space:nowrap;">#</th>' +
+            '<th width="110" style="padding:10px 10px;text-align:left;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;">Branch</th>' +
+            '<th width="158" style="padding:10px 10px;text-align:left;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;">MTD APE</th>' +
+            '<th width="108" style="padding:10px 10px;text-align:right;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;white-space:nowrap;">YTD APE</th>' +
+            '<th width="54"  style="padding:10px 10px;text-align:center;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;white-space:nowrap;">REC</th>' +
+            '<th width="76"  style="padding:10px 10px;text-align:center;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;white-space:nowrap;">Manpower</th>' +
+            '<th width="62"  style="padding:10px 10px;text-align:center;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;white-space:nowrap;">Active</th>' +
+            '<th width="68"  style="padding:10px 10px;text-align:center;font-family:' + FONT + ';font-size:10px;font-weight:700;letter-spacing:0.5px;color:' + SLATE + ';text-transform:uppercase;white-space:nowrap;">Activity</th>' +
           '</tr>' +
         '</thead>' +
         '<tbody>' + rows + totalRow + '</tbody>' +
@@ -1135,16 +1149,16 @@ function sendBranchSummaryEmail() {
     '</div>' +
 
     // ── Footer ──
-    '<div class="ft" style="background:#F8FAFC;border:1px solid #d1d9e0;border-top:none;' +
-    'border-radius:0 0 10px 10px;padding:14px 28px;">' +
+    '<div class="ft" style="background-color:' + PAGE_BG + ';border:1px solid ' + LINE + ';border-top:none;' +
+    'border-radius:0 0 14px 14px;padding:16px 28px;">' +
       '<table width="100%" cellpadding="0" cellspacing="0"><tr>' +
-        '<td style="font-size:11px;color:#94a3b8;line-height:2;">' +
-          '<strong style="color:#64748b;">Activity Ratio</strong>' +
+        '<td style="font-family:' + FONT + ';font-size:11px;color:' + SLATE + ';line-height:2;">' +
+          '<strong style="color:' + INK + ';">Activity Ratio</strong>' +
           ' = active agents (MTD APE &gt; 0) &divide; total manpower' +
           ' &nbsp;&nbsp;' +
-          '<span style="color:#16a34a;font-size:9px;">&#9679;</span> &ge;50%&nbsp;&nbsp;' +
-          '<span style="color:#d97706;font-size:9px;">&#9679;</span> 30&ndash;49%&nbsp;&nbsp;' +
-          '<span style="color:#dc2626;font-size:9px;">&#9679;</span> &lt;30%' +
+          '<span style="color:' + GREEN + ';font-size:9px;">&#9679;</span> &ge;50%&nbsp;&nbsp;' +
+          '<span style="color:#D97706;font-size:9px;">&#9679;</span> 30&ndash;49%&nbsp;&nbsp;' +
+          '<span style="color:#DC2626;font-size:9px;">&#9679;</span> &lt;30%' +
           '<br>' +
           'Generated ' + generatedAt + ' &nbsp;&middot;&nbsp; IDSS Data Platform' +
         '</td>' +
