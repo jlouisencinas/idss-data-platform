@@ -316,6 +316,13 @@ def run_pipeline(
         logger.info(f"  CSV written to : {csv_path}")
         logger.info("  Skipped: Drive upload, Apps Script trigger (email + sheet write), PRISM.")
         logger.info("=" * 60)
+        # Clear staging even on a dry run. The end-of-run cleanup below is never
+        # reached from here, and find_consolidated_summary() os.walk()s UNIT_DIR
+        # for the FIRST "*Consolidated*" PDF — so a dry run of an old report that
+        # left its summary behind would make the next run validate the current
+        # month against that stale summary.
+        for directory in (config.BRANCH_DIR, config.UNIT_DIR):
+            cleanup_directory(directory, keep_filename=None)
         return
 
     # ── Step 5: CLOUD — Upload to Drive & Trigger Apps Script ─────────────────
