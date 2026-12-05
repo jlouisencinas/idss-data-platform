@@ -12,7 +12,14 @@
 # Smart scheduling: the check-emails job first verifies that all 4 branch
 # report emails have arrived for a report date. If they have not, the job
 # exits cleanly and the pipeline is skipped until the next scheduled run.
-# Manual dispatch always bypasses this check and runs the full pipeline.
+# Manual dispatch always bypasses this check.
+#
+# Manual-dispatch inputs:
+#   report_date — replay an OLD report (YYYYMMDD). Blank = latest report.
+#   dry_run     — download + extract + transform + write the CSV, then STOP
+#                 before the Drive upload, the Apps Script trigger (so no
+#                 sheet write and no branch summary email) and PRISM. Use it
+#                 to exercise the replay path here without side effects.
 #
 # Required GitHub Secrets (Settings → Secrets → Actions):
 #   GMAIL_TOKEN_JSON      — OAuth2 token for jlouisencinas Gmail (report downloads)
@@ -33,6 +40,16 @@ on:
   schedule:
     - cron: "0 */3 * * *"   # every 3h → 8 AM / 11 AM / 2 PM / 5 PM / 8 PM / 11 PM / 2 AM / 5 AM Manila (UTC+8)
   workflow_dispatch:         # manual run — bypasses email check
+    inputs:
+      report_date:
+        description: "Replay an OLD report date (YYYYMMDD, e.g. 20261130). Leave blank to process the latest report."
+        required: false
+        type: string
+      dry_run:
+        description: "Dry run — stop before Drive upload, Apps Script (no sheet write, no email) and PRISM."
+        required: false
+        default: false
+        type: boolean
 
 jobs:
 
@@ -88,7 +105,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # PRISM enrichment is the only thing that drives a browser, and a dry run
+      # returns before it — so skip the ~170 MB Chromium download on dry runs.
       - name: Install Playwright browser
+        if: github.event.inputs.dry_run != 'true'
         run: playwright install chromium --with-deps
 
       - name: Run pipeline
@@ -103,4 +123,21 @@ jobs:
           PRISM_PASSWORD:       ${{ secrets.PRISM_PASSWORD }}
           PRISM_OTP_TOKEN_JSON: ${{ secrets.PRISM_OTP_TOKEN_JSON }}
           ANTHROPIC_API_KEY:    ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python main.py
+          # Passed through the environment rather than interpolated into the
+          # run script, so a manual-dispatch value can never be shell-injected.
+          # main.py validates the YYYYMMDD form before using it.
+          REPORT_DATE:          ${{ github.event.inputs.report_date }}
+          DRY_RUN:              ${{ github.event.inputs.dry_run }}
+        run: |
+          # Built as a bash array and expanded quoted, so a dispatch value can
+          # never be word-split or re-parsed as shell. main.py validates the
+          # YYYYMMDD form itself and exits 2 on anything else.
+          args=()
+          if [ -n "$REPORT_DATE" ]; then
+            args+=(--report-date "$REPORT_DATE")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          echo "Running: python main.py ${args[*]}"
+          python main.py "${args[@]}"

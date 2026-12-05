@@ -95,7 +95,11 @@ def _sheet_last_report_date() -> str | None:
     return _to_yyyymmdd(raw)
 
 
-def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None:
+def run_pipeline(
+    use_ai_validation: bool = False,
+    dry_run: bool = False,
+    report_date: str | None = None,
+) -> None:
     """
     Execute the full IDSS data pipeline end-to-end.
 
@@ -106,10 +110,22 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
                  locally, but SKIP the Drive upload, Apps Script trigger
                  (no email / no sheet write) and PRISM enrichment.
                  Safe for local testing — no production side effects.
+        report_date: Replay mode. When given ("YYYYMMDD"), process THAT
+                 report date instead of the latest one in Gmail. This
+                 bypasses the already-processed check, clears the staging
+                 dirs first, aborts if the parsed PDFs disagree with the
+                 requested date, skips PRISM, and runs the Apps Script
+                 "replay" phase so no summary email is sent and the
+                 non-month-scoped YTD IDSS / NAP IDSS columns are left
+                 alone. Note it DOES overwrite CLEANED_RAW and
+                 OFFICIAL_BRANCH_MTD with the replayed month — the next
+                 scheduled run restores them.
     """
     start = datetime.now()
     logger.info("=" * 60)
     logger.info("IDSS Data Platform — Pipeline START")
+    if report_date:
+        logger.info(f"REPLAY MODE — processing report date {report_date}")
     logger.info("=" * 60)
 
     # ── Step 0: Skip if the latest email report is already in the sheet ──────
@@ -119,6 +135,11 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
     # (Bypassed in dry-run so you can re-test extraction on the current report.)
     if dry_run:
         logger.info("DRY RUN — bypassing the already-processed date check.")
+    elif report_date:
+        logger.info(
+            f"REPLAY {report_date} — bypassing the already-processed date check "
+            "(re-processing an old report on purpose)."
+        )
     else:
         try:
             email_date = _latest_email_report_date()
@@ -138,10 +159,28 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
 
     # ── Step 1: CLOUD — Download from Gmail ──────────────────────────────────
     logger.info("[1/5] Downloading IDSS reports from Gmail...")
-    downloaded_files = download_latest_reports()
+
+    if report_date:
+        # A replay MUST start from empty staging dirs. Step 2 below processes
+        # every ZIP it finds in them and concatenates the results, and
+        # find_consolidated_summary() os.walk()s UNIT_DIR for the first
+        # "*Consolidated*" PDF it finds — so a leftover ZIP or extracted
+        # folder from an earlier run would silently mix another report date
+        # (or another month's official MTD) into this one.
+        for directory in (config.BRANCH_DIR, config.UNIT_DIR):
+            cleanup_directory(directory, keep_filename=None)
+        logger.info("REPLAY — cleared branch/unit staging directories first.")
+
+    downloaded_files = download_latest_reports(report_date=report_date)
 
     if not downloaded_files:
-        logger.info("No new files downloaded. Pipeline complete (nothing to process).")
+        if report_date:
+            logger.error(
+                f"REPLAY {report_date} — no ZIPs downloaded for that report date. "
+                "Check that the Branch/Unit report emails for it are still in Gmail."
+            )
+        else:
+            logger.info("No new files downloaded. Pipeline complete (nothing to process).")
         return
 
     logger.info(f"Downloaded {len(downloaded_files)} ZIP file(s): {downloaded_files}")
@@ -174,11 +213,15 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
                 continue
 
             for pdf_path in pdf_files:
-                report_date = extract_report_date(pdf_path)
-                logger.info(f"  Processing: {os.path.basename(pdf_path)} | Date: {report_date}")
+                # NB: a distinct name — must not shadow the report_date
+                # parameter, which the replay checks below depend on.
+                pdf_report_date = extract_report_date(pdf_path)
+                logger.info(
+                    f"  Processing: {os.path.basename(pdf_path)} | Date: {pdf_report_date}"
+                )
 
                 table_rows, orphan_rows = extract_raw_rows(pdf_path)
-                df = build_dataframe(table_rows, orphan_rows, report_date)
+                df = build_dataframe(table_rows, orphan_rows, pdf_report_date)
                 all_dfs.append(df)
 
             # Clean up the ZIP after processing
@@ -220,6 +263,16 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
         clean_date = datetime.strptime(report_date_str, "%B %d, %Y").strftime("%Y%m%d")
     except ValueError:
         clean_date = report_date_str.replace(" ", "_")
+
+    # Replay safety: the PDFs themselves must agree with the date we asked for.
+    # If they do not, something other than the requested report got staged, and
+    # continuing would write the wrong month's figures into Database 2026.
+    if report_date and clean_date != report_date:
+        raise RuntimeError(
+            f"Replay aborted — requested report date {report_date} but the "
+            f"parsed PDFs report {clean_date!r}. Nothing has been uploaded to "
+            "Drive or written to Sheets."
+        )
 
     csv_filename = f"Consolidated_Report_{clean_date}.csv"
     csv_path = os.path.join(config.OUTPUT_DIR, csv_filename)
@@ -285,13 +338,26 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
         ]
         replace_sheet_values(config.SPREADSHEET_ID, "OFFICIAL_BRANCH_MTD", values)
 
-    apps_script_ok = trigger_apps_script(config.WEBAPP_URL)
+    # A replay runs the "replay" phase: it refreshes CLEANED_RAW, re-freezes the
+    # replayed month's own columns and rebuilds BRANCH_APE_RECON, but does NOT
+    # send the branch summary email, does NOT touch the non-month-scoped
+    # YTD IDSS / NAP IDSS columns, and does NOT queue delisted or unknown
+    # agents off a months-old report. See processReplayPhase() in appscript.js.
+    apps_script_ok = trigger_apps_script(
+        config.WEBAPP_URL,
+        phase="replay" if report_date else None,
+    )
 
     # ── Step 6: PRISM — Enrich new agents ────────────────────────────────────
     # The Apps Script (step 5) creates PENDING_PRISM_UPDATE with any new agents
     # flagged BRANCH = FOR_DB_UPDATE. We now fetch their details from Prism and
     # write them back to Database 2026.
-    if apps_script_ok and config.SPREADSHEET_ID and config.PRISM_USERNAME and config.PRISM_PASSWORD:
+    if report_date:
+        # No PRISM on a replay: the replay phase never queues new agents, so
+        # there is nothing legitimate to enrich, and enriching off a months-old
+        # report would overwrite current Database 2026 rows with stale details.
+        logger.info("[6/6] Skipping PRISM enrichment — replay run.")
+    elif apps_script_ok and config.SPREADSHEET_ID and config.PRISM_USERNAME and config.PRISM_PASSWORD:
         logger.info("[6/6] Running PRISM agent enrichment...")
         prism_result = run_prism_update(
             spreadsheet_id=config.SPREADSHEET_ID,
@@ -336,4 +402,11 @@ def run_pipeline(use_ai_validation: bool = False, dry_run: bool = False) -> None
     logger.info("=" * 60)
     logger.info(f"IDSS Data Platform — Pipeline COMPLETE ({elapsed:.1f}s)")
     logger.info(f"Output: {csv_path}")
+    if report_date:
+        logger.warning(
+            f"REPLAY {report_date} complete. CLEANED_RAW and OFFICIAL_BRANCH_MTD "
+            "now hold the REPLAYED month, not the current one — BRANCH_APE_RECON "
+            "and the dashboard read from them. Re-run the current report (or wait "
+            "for the next scheduled run) to restore them."
+        )
     logger.info("=" * 60)

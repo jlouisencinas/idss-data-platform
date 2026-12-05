@@ -5,9 +5,24 @@
 //           (PENDING_TERMINATION_CHECK) instead of being deleted.
 //           Deletion happens only after PRISM confirms termination,
 //           via scripts/audit_terminated.py + scripts/delete_terminated.py.
+//  Updated: added the "replay" phase (?phase=replay) so an OLD report date
+//           can be re-processed without emailing branch managers or
+//           rolling the non-month-scoped YTD IDSS / NAP IDSS columns
+//           backwards. Triggered by `python main.py --report-date`.
 // ============================================================
 
 function doPost(e) {
+  // ?phase=replay → the replay-safe subset, for re-processing an OLD report
+  //                 date (see processReplayPhase below).
+  // anything else, including no phase at all → the normal full chain, so
+  //                 existing callers and manual POSTs behave exactly as before.
+  const phase = (e && e.parameter && e.parameter.phase) || "";
+
+  if (phase === "replay") {
+    processReplayPhase();
+    return ContentService.createTextOutput("Replay phase complete (no email sent)");
+  }
+
   processAndFreezeProductionData();
   return ContentService.createTextOutput("Database updated successfully");
 }
@@ -22,6 +37,51 @@ function processAndFreezeProductionData() {
   buildBranchApeReconciliation();  // reconcile Database <MONTH> APE vs CLEANED_RAW MTD APE per branch
   sendBranchSummaryEmail();
   Logger.log("All steps completed.");
+}
+
+/* =====================================================
+   REPLAY PHASE — re-process an OLD report date safely.
+
+   Triggered by the Python pipeline's replay run:
+     python main.py --report-date 20261130
+   which POSTs ?phase=replay (integrations/apps_script.py).
+
+   Runs ONLY the steps whose writes are scoped to the
+   replayed report's OWN month, so replaying e.g. the
+   Nov 30 report cannot corrupt the current month:
+
+     ✓ updateUnitColumnFromDatabase  — refresh CLEANED_RAW's UNIT column
+     ✓ freezeCurrentMonthValues({includeYtdNap:false})
+                                     — writes <MON> CC / <MON> APE only
+     ✓ freezeMonthlyRecCount         — <MON> REC, month-windowed
+     ✓ buildBranchApeReconciliation  — rebuilt from scratch every run anyway
+
+   Deliberately SKIPPED, and why:
+
+     ✗ queueDelistedAgents — a "*" from months ago is not current evidence
+         of delisting; queueing off it would feed stale candidates into
+         PENDING_TERMINATION_CHECK for someone to verify against PRISM.
+     ✗ appendUnknownAgentsToDatabase — agents who were new as of the old
+         report have since been onboarded. Re-appending would duplicate
+         them, or re-flag them BRANCH = FOR_DB_UPDATE and send already-
+         enriched agents back through PRISM.
+     ✗ YTD IDSS / NAP IDSS — single columns, NOT month-scoped. Writing them
+         from an old report rolls every agent's year-to-date backwards.
+     ✗ sendBranchSummaryEmail — never email branch managers a months-old
+         summary. This is the main reason a replay needs its own phase.
+
+   Still overwritten by a replay (unavoidable — they are single-state
+   sheets): CLEANED_RAW and OFFICIAL_BRANCH_MTD, which BRANCH_APE_RECON and
+   the dashboard read from. Re-run the current report afterwards, or let the
+   next scheduled run restore them.
+===================================================== */
+function processReplayPhase() {
+  Logger.log("Starting REPLAY phase (re-processing an old report)...");
+  updateUnitColumnFromDatabase();
+  freezeCurrentMonthValues({ includeYtdNap: false });
+  freezeMonthlyRecCount();
+  buildBranchApeReconciliation();
+  Logger.log("REPLAY phase complete — no email sent, YTD IDSS / NAP IDSS untouched.");
 }
 
 /* =====================================================
@@ -419,8 +479,15 @@ function appendUnknownAgentsToDatabase() {
 /* =====================================================
    STEP 3: Freeze current month values into Database
 ===================================================== */
-function freezeCurrentMonthValues() {
+function freezeCurrentMonthValues(opts) {
   Logger.log("Starting freezeCurrentMonthValues");
+
+  // includeYtdNap=false is used by the replay phase. YTD IDSS and NAP IDSS are
+  // single, non-month-scoped columns, so writing them from an old report would
+  // roll every agent's year-to-date figures backwards. <MON> CC / <MON> APE are
+  // safe either way — they only ever touch the replayed report's own month.
+  // Defaults to true, so every existing caller is unchanged.
+  const includeYtdNap = !(opts && opts.includeYtdNap === false);
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const dbSheet = ss.getSheetByName("Database 2026");
@@ -449,8 +516,19 @@ function freezeCurrentMonthValues() {
   const ytdCol = colIndex("YTD IDSS");
   const napCol = colIndex("NAP IDSS");
 
-  if ([ccCol, apeCol, ytdCol, napCol].some(c => c === 0)) {
-    SpreadsheetApp.getUi().alert("One or more required columns are missing.");
+  const requiredCols = includeYtdNap
+    ? [ccCol, apeCol, ytdCol, napCol]
+    : [ccCol, apeCol];
+
+  if (requiredCols.some(c => c === 0)) {
+    // NOT getUi().alert(): this function runs from doPost() in a web app,
+    // where there is no UI context and getUi() itself throws — masking the
+    // real "missing column" cause with an unrelated error. Log and bail.
+    Logger.log(
+      "freezeCurrentMonthValues: missing Database column(s) — " +
+      month + " CC=" + ccCol + ", " + month + " APE=" + apeCol +
+      ", YTD IDSS=" + ytdCol + ", NAP IDSS=" + napCol + " — skipping."
+    );
     return;
   }
 
@@ -487,10 +565,16 @@ function freezeCurrentMonthValues() {
 
   dbSheet.getRange(startRow, ccCol,  count, 1).setValues(cc);
   dbSheet.getRange(startRow, apeCol, count, 1).setValues(ape);
-  dbSheet.getRange(startRow, ytdCol, count, 1).setValues(ytd);
-  dbSheet.getRange(startRow, napCol, count, 1).setValues(nap);
 
-  Logger.log(`Frozen values written for ${count} agents`);
+  if (includeYtdNap) {
+    dbSheet.getRange(startRow, ytdCol, count, 1).setValues(ytd);
+    dbSheet.getRange(startRow, napCol, count, 1).setValues(nap);
+  }
+
+  Logger.log(
+    `Frozen ${month} CC/APE for ${count} agents` +
+    (includeYtdNap ? ", plus YTD IDSS / NAP IDSS" : " (YTD IDSS / NAP IDSS skipped — replay)")
+  );
 }
 
 /* =====================================================
@@ -1165,6 +1249,13 @@ function sendBranchSummaryEmail() {
    full pipeline. Requires CLEANED_RAW to have data
    from the last run (so the date cell O1 is populated).
 ===================================================== */
+/* Manual: run the replay-safe phase from the editor — identical to what
+   `python main.py --report-date <YYYYMMDD>` triggers. Expects CLEANED_RAW to
+   already hold the old report (O1 = its report date). Sends no email. */
+function testReplayPhase() {
+  processReplayPhase();
+}
+
 function testBranchSummaryEmail() {
   sendBranchSummaryEmail();
 }
