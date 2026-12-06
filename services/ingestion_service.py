@@ -21,11 +21,16 @@ from core.logger import get_logger
 logger = get_logger(__name__)
 
 
-def download_latest_reports() -> list:
+def download_latest_reports(report_date: str | None = None) -> list:
     """
-    Connect to Gmail, find the latest IDSS report emails,
-    download all ZIP attachments, and return the list of
-    downloaded filenames.
+    Connect to Gmail, find the IDSS report emails, download all ZIP
+    attachments, and return the list of downloaded filenames.
+
+    Args:
+        report_date: When given ("YYYYMMDD"), download the reports for that
+                     specific report date instead of the most recent one.
+                     Used to replay an old report; returns [] if no email
+                     exists for that date rather than falling back.
     """
     logger.info("Starting ingestion — connecting to Gmail...")
 
@@ -42,6 +47,7 @@ def download_latest_reports() -> list:
         config.BRANCH_SUBJECT_QUERY,
         max_messages=config.MAX_MESSAGES,
         retries=config.DOWNLOAD_RETRIES,
+        report_date=report_date,
     )
 
     if branch_ids:
@@ -61,6 +67,7 @@ def download_latest_reports() -> list:
         config.UNIT_SUBJECT_QUERY,
         max_messages=config.MAX_MESSAGES,
         retries=config.DOWNLOAD_RETRIES,
+        report_date=report_date,
     )
 
     if unit_ids:

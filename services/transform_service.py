@@ -93,6 +93,55 @@ def _parse_agent_row(row: list) -> list | None:
     return cleaned
 
 
+def _pick_richest_capture(df: pd.DataFrame, group_keys: list, numeric_cols: list) -> pd.DataFrame:
+    """
+    Collapse several captures of the same agent into ONE row, never summing.
+
+    The same agent is often captured TWICE — once by the pdfplumber table
+    extractor and once by the orphan-row fallback — and the two captures
+    usually differ in a trailing column (e.g. NET CC padding), so
+    drop_duplicates cannot collapse them. Summing would DOUBLE the agent's
+    production (e.g. PACAMALAN 36,000 -> 72,000), so exactly one capture wins.
+
+    Two choices are made INDEPENDENTLY, because they do not always point at the
+    same capture:
+
+      * the numeric figures come from the RICHEST capture — most non-zero
+        values — taken as a whole row, so figures are never mixed across
+        captures.
+      * AGENT NAME is the LONGEST variant seen for that agent code.
+
+    Ranking by name length first (the behaviour before this helper) silently
+    dropped production: pdfplumber sometimes splits a surname into its own
+    column, which shortens the orphan capture's parsed name even though that
+    capture is the one carrying the agent's MTD figures. REIGN agent 70170281
+    on the 2026-11-30 report lost 30,907.08 of MTD APE that way — its table
+    capture parsed the full 29-character name with zero production, while the
+    orphan capture parsed 22 characters and held the real numbers. Richness
+    decides the figures now; the name is recovered separately, so neither
+    choice can cost the other.
+
+    Ties on richness fall back to the longer name, which keeps the previous
+    behaviour for genuine duplicate captures that differ only in padding.
+    """
+    scored = df.assign(
+        _name_len=df["AGENT NAME"].str.len(),
+        _num_score=(df[numeric_cols] != 0).sum(axis=1),
+    )
+
+    nums = (
+        scored.sort_values(["_num_score", "_name_len"], ascending=False)
+              .groupby(group_keys, sort=False)
+              .head(1)[group_keys + numeric_cols]
+    )
+    names = (
+        scored.sort_values("_name_len", ascending=False)
+              .groupby(group_keys, sort=False)
+              .head(1)[group_keys + ["AGENT NAME"]]
+    )
+    return names.merge(nums, on=group_keys, how="inner")
+
+
 def build_dataframe(table_rows: list, orphan_rows: list, report_date: str) -> pd.DataFrame:
     """
     Combine table and orphan rows, clean them, deduplicate,
@@ -116,20 +165,10 @@ def build_dataframe(table_rows: list, orphan_rows: list, report_date: str) -> pd
     if delisted_codes:
         logger.info(f"Delisted (*) agents detected: {sorted(delisted_codes)}")
 
-    # One row per agent. The same agent is often captured TWICE — once by the
-    # pdfplumber table extractor and once by the orphan-row fallback — and the
-    # two captures usually differ in a trailing column (e.g. NET CC padding),
-    # so drop_duplicates can't collapse them. Summing would therefore DOUBLE the
-    # agent's production (e.g. PACAMALAN 36,000 -> 72,000). Keep the single
-    # richest capture instead: longest AGENT NAME, then most-populated numerics.
+    # One row per agent — the richest capture's figures plus the fullest name.
+    # See _pick_richest_capture() for why those two are chosen separately.
     df = df.drop_duplicates(subset=["AGENT CODE"] + numeric_cols)
-    df["_name_len"]  = df["AGENT NAME"].str.len()
-    df["_num_score"] = (df[numeric_cols] != 0).sum(axis=1)
-    df = df.sort_values(["_name_len", "_num_score"], ascending=False)
-    df = df.groupby("AGENT CODE", as_index=False).agg(
-        {"AGENT NAME": "first", **{c: "first" for c in numeric_cols}}
-    )
-    df.drop(columns=["_name_len", "_num_score"], errors="ignore", inplace=True)
+    df = _pick_richest_capture(df, ["AGENT CODE"], numeric_cols)
 
     # Re-apply the "*" marker to delisted agents (post-grouping, guaranteed)
     if delisted_codes:
@@ -162,15 +201,9 @@ def finalize_consolidated(df: pd.DataFrame) -> pd.DataFrame:
     delisted_codes = set(df.loc[name_stripped.str.endswith("*"), "AGENT CODE"])
     df["AGENT NAME"] = name_stripped.str.replace(r"\s*\*+\s*$", "", regex=True).str.strip()
 
-    # One row per agent per report date — take the richest capture, never sum
-    # (as in build_dataframe: summing duplicate captures double-counts an agent).
-    df["_name_len"]  = df["AGENT NAME"].str.len()
-    df["_num_score"] = (df[numeric_cols] != 0).sum(axis=1)
-    df = df.sort_values(["_name_len", "_num_score"], ascending=False)
-    df = df.groupby(["AGENT CODE", "REPORT_DATE"], as_index=False).agg(
-        {"AGENT NAME": "first", **{c: "first" for c in numeric_cols}}
-    )
-    df.drop(columns=["_name_len", "_num_score"], errors="ignore", inplace=True)
+    # One row per agent per report date — same rule as build_dataframe, applied
+    # across files, so an agent captured in two branch reports is never summed.
+    df = _pick_richest_capture(df, ["AGENT CODE", "REPORT_DATE"], numeric_cols)
 
     if delisted_codes:
         mask = df["AGENT CODE"].isin(delisted_codes)

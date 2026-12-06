@@ -101,16 +101,35 @@ def fetch_latest_messages(
     query_subject: str,
     max_messages: int = 30,
     retries: int = 3,
+    report_date: str | None = None,
 ):
     """
     Search Gmail for messages matching subject_regex.
-    Returns (list_of_message_ids, latest_date_str).
+
+    Args:
+        report_date: When given ("YYYYMMDD"), return the messages for THAT
+                     report date instead of the most recent one. The report
+                     date is part of the subject line ("Branch Production
+                     Reports as of 20261130"), so the date is pushed into the
+                     Gmail query itself — an old report is found by one exact
+                     search rather than by paging back through max_messages
+                     worth of newer reports.
+
+    Returns (list_of_message_ids, report_date_str).
     """
+    # The subject carries the report date, so an exact-date request becomes an
+    # exact subject search and does not depend on how many newer reports exist.
+    query = (
+        f'subject:"{query_subject} as of {report_date}"'
+        if report_date
+        else f"subject:{query_subject}"
+    )
+
     for attempt in range(1, retries + 1):
         try:
             results = service.users().messages().list(
                 userId="me",
-                q=f"subject:{query_subject}",
+                q=query,
                 maxResults=max_messages,
             ).execute()
 
@@ -134,11 +153,36 @@ def fetch_latest_messages(
                 if not match:
                     continue
 
-                report_date = match.groups()[1]
-                reports.append({"id": msg["id"], "date": report_date})
+                # NB: a distinct name — must not shadow the report_date
+                # parameter, which the exact-date selection below depends on.
+                msg_report_date = match.groups()[1]
+                reports.append({"id": msg["id"], "date": msg_report_date})
 
             if not reports:
+                if report_date:
+                    logger.warning(
+                        f"No '{query_subject}' email found for report date {report_date}."
+                    )
                 return [], None
+
+            if report_date:
+                # Exact-date replay: never silently fall back to the newest
+                # report. If the requested date is not present the caller must
+                # get nothing, so the pipeline aborts instead of processing a
+                # different report than the one that was asked for.
+                matched = [r["id"] for r in reports if r["date"] == report_date]
+                if not matched:
+                    found = sorted({r["date"] for r in reports})
+                    logger.warning(
+                        f"No '{query_subject}' email matched report date "
+                        f"{report_date} (found: {found})."
+                    )
+                    return [], None
+                logger.info(
+                    f"Report date {report_date} requested — "
+                    f"{len(matched)} '{query_subject}' message(s) matched."
+                )
+                return matched, report_date
 
             latest_date = max(r["date"] for r in reports)
             latest_ids  = [r["id"] for r in reports if r["date"] == latest_date]
