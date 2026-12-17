@@ -187,6 +187,16 @@ def run():
           "Nothing has been written." in js,
           "assertDbSheet_ does not hard-stop")
 
+    # With no ?year= the tab is resolved from CLEANED_RAW!O1, so it must be
+    # looked up BEFORE updateUnitColumnFromDatabase() wipes that sheet.
+    # Clearing first breaks every run that does not send the parameter —
+    # manual editor runs, and any pipeline older than it.
+    lookup = js.find("const dbSheet = getDbSheet_(ss);")
+    clear = js.find("rawSheet.clearContents();")
+    check("the tab is resolved before CLEANED_RAW is cleared",
+          lookup != -1 and clear != -1 and lookup < clear,
+          f"lookup at offset {lookup}, clearContents at {clear}")
+
     print()
     print("=" * 56)
     ok = all(results)

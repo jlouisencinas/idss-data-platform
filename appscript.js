@@ -180,12 +180,17 @@ function updateUnitColumnFromDatabase() {
 
   const rawSheet =
     ss.getSheetByName(RAW_SHEET_NAME) || ss.insertSheet(RAW_SHEET_NAME);
-  rawSheet.clearContents();
-
+  // Resolve the tab BEFORE clearing CLEANED_RAW. With no ?year= — a manual run
+  // from the editor, or a pipeline older than that parameter — getDbYear_ falls
+  // back to CLEANED_RAW!O1, and clearing first wipes the only copy of the report
+  // date, so every such run would die right here. Order matters; do not move
+  // this back below the clear.
   const dbSheet = getDbSheet_(ss);
   if (!dbSheet) {
     throw new Error("Database tab for this report not found — see the log above.");
   }
+
+  rawSheet.clearContents();
 
   /* ---- Build AGENT CODE → UNIT map ---- */
   const dbData = dbSheet.getDataRange().getValues();
