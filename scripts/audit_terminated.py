@@ -3,7 +3,7 @@ scripts/audit_terminated.py
 ---------------------------
 STANDALONE PRISM termination audit — NOT part of the daily pipeline.
 
-Purpose: catch agents in Database 2026 that are already TERMINATED in PRISM
+Purpose: catch agents in the year's Database tab already TERMINATED in PRISM
 but never showed a "*" in a report. Walks every agent code, looks each up in
 PRISM, and records its STATUS in a new TERMINATED_AUDIT sheet.
 
@@ -17,7 +17,7 @@ Design for ~675 agents:
 
 Usage:
   py scripts/audit_terminated.py --recon 5     # find the STATUS label (writes nothing)
-  py scripts/audit_terminated.py               # full audit of Database 2026 (resumable)
+  py scripts/audit_terminated.py               # full audit of this year's tab (resumable)
   py scripts/audit_terminated.py --queue       # verify ONLY the delisted (*) agents the
                                                #   Apps Script queued in PENDING_TERMINATION_CHECK
   py scripts/audit_terminated.py --limit 150   # do up to 150 new agents this run
@@ -60,9 +60,9 @@ HEADERS     = ["AGENT CODE", "AGENT NAME", "STATUS", "TERMINATED", "CHECKED_AT"]
 TERMINATED_KEYWORDS = ("TERMINAT", "RESIGN", "CANCEL")
 
 
-def load_db_agents(sid):
-    """Return [(agent_code, agent_name), ...] from Database 2026."""
-    rows = read_range(sid, "Database 2026!A:Z")
+def load_db_agents(sid, db_sheet):
+    """Return [(agent_code, agent_name), ...] from the given Database tab."""
+    rows = read_range(sid, f"{db_sheet}!A:Z")
     if not rows:
         return []
     hdr = rows[0]
@@ -136,7 +136,15 @@ def main():
                          "then mark each CHECKED")
     ap.add_argument("--limit", type=int, default=0, help="Process up to N new agents this run")
     ap.add_argument("--headful", action="store_true", help="Show the browser window")
+    ap.add_argument("--year", type=int, default=None,
+                    help="Database tab year (default: current calendar year).")
     args = ap.parse_args()
+
+    # Audits a single year's tab. Defaults to the current calendar year —
+    # fine for a manual audit, unlike the pipeline, which must key off the
+    # report date because December's report lands in January.
+    db_sheet = config.db_sheet_name(args.year or datetime.now().year)
+    logger.info(f"Auditing {db_sheet}")
 
     sid = config.SPREADSHEET_ID
     if not (sid and config.PRISM_USERNAME and config.PRISM_PASSWORD):
@@ -150,7 +158,7 @@ def main():
         qrow   = {c: _r for (c, n, _r) in queued}
         logger.info(f"Queue ({QUEUE_SHEET}) PENDING agents: {len(agents)}")
     else:
-        agents = load_db_agents(sid)
+        agents = load_db_agents(sid, db_sheet)
         logger.info(f"Database agents: {len(agents)}")
 
     if not args.recon:

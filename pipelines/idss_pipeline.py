@@ -264,6 +264,22 @@ def run_pipeline(
     except ValueError:
         clean_date = report_date_str.replace(" ", "_")
 
+    # Which year's Database tab this report belongs to. Taken from the
+    # report's OWN date, never datetime.now() — the December 31 report does
+    # not arrive until early January, so a January run can legitimately
+    # belong to the previous year's tab. Resolved here, before anything is
+    # uploaded, so an unreadable date stops the run while it is still free.
+    try:
+        db_sheet = config.db_sheet_name(clean_date)
+    except ValueError:
+        raise RuntimeError(
+            "Cannot tell which Database tab this report belongs to — the "
+            f"parsed report date is {report_date_str!r}. Nothing has been "
+            "uploaded to Drive or written to Sheets."
+        )
+    report_year = clean_date[:4]
+    logger.info(f"Target database tab: {db_sheet}")
+
     # Replay safety: the PDFs themselves must agree with the date we asked for.
     # If they do not, something other than the requested report got staged, and
     # continuing would write the wrong month's figures into Database 2026.
@@ -313,6 +329,7 @@ def run_pipeline(
         logger.info("DRY RUN — stopping before any production side effects.")
         logger.info(f"  Rows extracted : {len(final_df)}")
         logger.info(f"  Report date    : {report_date_str}")
+        logger.info(f"  Database tab   : {db_sheet}")
         logger.info(f"  CSV written to : {csv_path}")
         logger.info("  Skipped: Drive upload, Apps Script trigger (email + sheet write), PRISM.")
         logger.info("=" * 60)
@@ -353,6 +370,7 @@ def run_pipeline(
     apps_script_ok = trigger_apps_script(
         config.WEBAPP_URL,
         phase="replay" if report_date else None,
+        year=report_year,
     )
 
     # ── Step 6: PRISM — Enrich new agents ────────────────────────────────────
@@ -371,6 +389,7 @@ def run_pipeline(
             prism_username=config.PRISM_USERNAME,
             prism_password=config.PRISM_PASSWORD,
             headless=True,
+            db_sheet=db_sheet,
         )
         updated   = len(prism_result.get("updated", []))
         not_found = len(prism_result.get("not_found", []))

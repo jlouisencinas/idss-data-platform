@@ -2,7 +2,7 @@
 scripts/delete_terminated.py
 ----------------------------
 Read TERMINATED_AUDIT, find agents flagged TERMINATED, and delete their
-entire row from Database 2026. Matches by AGENT CODE (falls back to AGENT NAME).
+entire row from the year's Database tab. Matches by AGENT CODE (falls back to AGENT NAME).
 
 Defaults to a DRY RUN — it lists exactly which Database rows it would delete.
 Re-run with --commit to actually delete them.
@@ -18,6 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from datetime import datetime
+
 from core import config
 from core.logger import get_logger
 from connectors.sheets_connector import read_range, delete_rows
@@ -25,7 +27,7 @@ from connectors.sheets_connector import read_range, delete_rows
 logger = get_logger("delete-terminated")
 
 AUDIT_SHEET = "TERMINATED_AUDIT"
-DB_SHEET    = "Database 2026"
+# Resolved per run from --year; see main().
 
 
 def norm(s):
@@ -41,9 +43,14 @@ def norm_name(s):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Delete terminated agents from Database 2026")
+    ap = argparse.ArgumentParser(description="Delete terminated agents from a Database tab")
     ap.add_argument("--commit", action="store_true", help="Actually delete (default: dry run)")
+    ap.add_argument("--year", type=int, default=None,
+                    help="Database tab year (default: current calendar year).")
     args = ap.parse_args()
+
+    DB_SHEET = config.db_sheet_name(args.year or datetime.now().year)
+    logger.info(f"Target tab: {DB_SHEET}")
 
     sid = config.SPREADSHEET_ID
     if not sid:
@@ -76,7 +83,7 @@ def main():
         logger.info("No terminated agents flagged — nothing to delete.")
         return
 
-    # ── 2. Read Database 2026 → find matching rows ─────────────────────────────
+    # ── 2. Read the Database tab → find matching rows ──────────────────────────
     db = read_range(sid, f"{DB_SHEET}!A:Z")
     if not db:
         logger.error(f"{DB_SHEET} is empty or unreadable.")
@@ -95,10 +102,10 @@ def main():
             to_delete.append((i, code, name))
 
     if not to_delete:
-        logger.info("No matching Database 2026 rows (already removed?).")
+        logger.info(f"No matching {DB_SHEET} rows (already removed?).")
         return
 
-    logger.info(f"{len(to_delete)} Database 2026 row(s) match terminated agents:")
+    logger.info(f"{len(to_delete)} {DB_SHEET} row(s) match terminated agents:")
     for rn, code, name in to_delete:
         logger.info(f"   row {rn}:  {code}  {name}")
 
