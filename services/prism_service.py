@@ -9,7 +9,7 @@ Uses Playwright (headless Chromium) to:
   3. For each agent in PENDING_PRISM_UPDATE:
        a. Search by agent code
        b. Extract 5 fields from the Agent Details page
-       c. Write them back to Database 2026 via the Sheets API
+       c. Write them back to the year's Database tab via the Sheets API
        d. Mark the agent as DONE in PENDING_PRISM_UPDATE
 
 Called by the pipeline after the Apps Script step when new agents exist.
@@ -24,6 +24,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 from connectors.gmail_connector import get_otp_gmail_service, read_prism_otp
 from connectors.sheets_connector import (
     find_agent_row,
+    DEFAULT_DB_SHEET,
     get_pending_agents,
     mark_pending_agent_done,
     update_agent_prism_data,
@@ -1125,6 +1126,7 @@ def run_prism_update(
     prism_username: str,
     prism_password: str,
     headless: bool = True,
+    db_sheet: str = None,
 ) -> dict:
     """
     Full PRISM enrichment run for all PENDING agents.
@@ -1137,7 +1139,7 @@ def run_prism_update(
            a. Check session is still active (re-login if needed)
            b. Navigate to Agent Information, search by code
            c. Extract 5 fields
-           d. Update Database 2026 via Sheets API
+           d. Update the year's Database tab via Sheets API
            e. Mark agent DONE in PENDING_PRISM_UPDATE
       5. Return summary report
 
@@ -1157,6 +1159,11 @@ def run_prism_update(
     result = {"updated": [], "not_found": [], "errors": []}
 
     # ── Step 1: Check for pending agents ──────────────────────────────────────
+    # The tab for the REPORT's year. Resolved once here so the row lookup and
+    # the write below can never land on different years' tabs.
+    db_sheet = db_sheet or DEFAULT_DB_SHEET
+    logger.info(f"PRISM enrichment target tab: {db_sheet}")
+
     pending = get_pending_agents(spreadsheet_id)
     if not pending:
         logger.info("No pending agents — PRISM update skipped.")
@@ -1257,21 +1264,21 @@ def run_prism_update(
                     prism.click_agent_result(agent_code)
                     details = prism.extract_agent_details()
 
-                    # 5d: Find row in Database 2026 and write
-                    db_row = find_agent_row(spreadsheet_id, agent_code)
+                    # 5d: Find row in the year's Database tab and write
+                    db_row = find_agent_row(spreadsheet_id, agent_code, db_sheet=db_sheet)
                     if db_row is None:
                         logger.error(
-                            f"Agent {agent_code} missing from Database 2026 — "
+                            f"Agent {agent_code} missing from {db_sheet} — "
                             "Apps Script may not have run yet."
                         )
                         mark_pending_agent_done(spreadsheet_id, sheet_row, "ERROR")
                         result["errors"].append({
                             "agent_code": agent_code,
-                            "error": "Not in Database 2026",
+                            "error": f"Not in {db_sheet}",
                         })
                         continue
 
-                    update_agent_prism_data(spreadsheet_id, db_row, details)
+                    update_agent_prism_data(spreadsheet_id, db_row, details, db_sheet=db_sheet)
 
                     # 5e: Mark done
                     mark_pending_agent_done(spreadsheet_id, sheet_row, "DONE")
@@ -1310,15 +1317,15 @@ def run_prism_update(
                             continue
                         prism.click_agent_result(agent_code)
                         details = prism.extract_agent_details()
-                        db_row = find_agent_row(spreadsheet_id, agent_code)
+                        db_row = find_agent_row(spreadsheet_id, agent_code, db_sheet=db_sheet)
                         if db_row:
-                            update_agent_prism_data(spreadsheet_id, db_row, details)
+                            update_agent_prism_data(spreadsheet_id, db_row, details, db_sheet=db_sheet)
                             mark_pending_agent_done(spreadsheet_id, sheet_row, "DONE")
                             result["updated"].append({"agent_code": agent_code, "agent_name": agent_name, "details": details})
                             logger.info(f"✓ Agent {agent_code} updated after re-login retry.")
                         else:
                             mark_pending_agent_done(spreadsheet_id, sheet_row, "ERROR")
-                            result["errors"].append({"agent_code": agent_code, "error": "Not in Database 2026"})
+                            result["errors"].append({"agent_code": agent_code, "error": f"Not in {db_sheet}"})
                     except Exception as retry_err:
                         mark_pending_agent_done(spreadsheet_id, sheet_row, "ERROR")
                         result["errors"].append({"agent_code": agent_code, "error": f"Retry failed: {retry_err}"})

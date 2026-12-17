@@ -19,6 +19,7 @@ def trigger_apps_script(
     webapp_url: str,
     timeout: int = 30,
     phase: str | None = None,
+    year: str | None = None,
 ) -> bool:
     """
     Trigger the Google Apps Script Web App via HTTP POST.
@@ -35,11 +36,25 @@ def trigger_apps_script(
     Returns:
         True if the trigger succeeded (HTTP 2xx), False otherwise.
     """
-    url = webapp_url
+    # The Apps Script resolves its Database tab from ?year, because it clears
+    # CLEANED_RAW before repopulating it and so cannot read the report date
+    # out of the sheet at the moment it needs the tab.
+    params = []
     if phase:
+        params.append(f"phase={phase}")
+    if year:
+        params.append(f"year={year}")
+
+    url = webapp_url
+    if params:
         sep = "&" if "?" in webapp_url else "?"
-        url = f"{webapp_url}{sep}phase={phase}"
-        logger.info(f"Triggering Apps Script phase '{phase}'...")
+        url = f"{webapp_url}{sep}{'&'.join(params)}"
+        logger.info(
+            "Triggering Apps Script"
+            + (f" phase '{phase}'" if phase else "")
+            + (f" for Database {year}" if year else "")
+            + "..."
+        )
 
     try:
         response = requests.post(url, timeout=timeout)

@@ -61,6 +61,23 @@ DRIVE_TOKEN_JSON     = os.environ.get("DRIVE_TOKEN_JSON", "")        # contents 
 
 # ─── Gmail ────────────────────────────────────────────────────────────────────
 GMAIL_SCOPES         = ["https://www.googleapis.com/auth/gmail.readonly"]
+
+# ─── Per-year database tab ───────────────────────────────────────────────────
+# One tab per calendar year: "Database 2026", "Database 2027", ...
+# ALWAYS derive the year from the REPORT's own date, never from datetime.now():
+# the December 31 report does not arrive until early January, so a January run
+# can legitimately belong to the previous year's tab.
+# Create next year's tab with: py scripts/create_year_sheet.py --year <YEAR> --commit
+DB_SHEET_PREFIX      = "Database"
+
+
+def db_sheet_name(year) -> str:
+    """'Database 2027' for 2027, "2027" or "20271130" alike."""
+    text = str(year).strip()
+    if len(text) >= 4 and text[:4].isdigit():
+        return f"{DB_SHEET_PREFIX} {text[:4]}"
+    raise ValueError(f"Cannot read a 4-digit year from {year!r}.")
+
 BRANCH_SUBJECT_QUERY = "Branch Production Reports"
 UNIT_SUBJECT_QUERY   = "Unit Production Reports"
 MAX_MESSAGES         = 30

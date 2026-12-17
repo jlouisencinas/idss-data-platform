@@ -11,12 +11,28 @@
 //           backwards. Triggered by `python main.py --report-date`.
 // ============================================================
 
+/* Set by doPost() from ?year=; null for manual editor runs. One execution
+   per request in Apps Script, so this cannot leak between runs. */
+var REQUESTED_DB_YEAR_ = null;
+
 function doPost(e) {
   // ?phase=replay → the replay-safe subset, for re-processing an OLD report
   //                 date (see processReplayPhase below).
   // anything else, including no phase at all → the normal full chain, so
   //                 existing callers and manual POSTs behave exactly as before.
   const phase = (e && e.parameter && e.parameter.phase) || "";
+
+  // ?year=YYYY names the Database tab to write to. The Python pipeline
+  // sends it because IT parsed and validated the report date; relying on
+  // CLEANED_RAW!O1 here would be wrong, since updateUnitColumnFromDatabase()
+  // clears that sheet before repopulating it from the CSV. Manual runs from
+  // the editor send nothing and fall back to O1, which is correct for
+  // re-running whatever report is already loaded.
+  const yearParam = (e && e.parameter && e.parameter.year) || "";
+  REQUESTED_DB_YEAR_ = /^\d{4}$/.test(yearParam) ? yearParam : null;
+  if (yearParam && !REQUESTED_DB_YEAR_) {
+    throw new Error("Ignoring malformed ?year=" + yearParam + " rather than guessing a tab.");
+  }
 
   if (phase === "replay") {
     processReplayPhase();
@@ -27,8 +43,73 @@ function doPost(e) {
   return ContentService.createTextOutput("Database updated successfully");
 }
 
+/* =====================================================
+   WHICH YEAR'S DATABASE TAB?
+
+   The destination comes from the REPORT's own date in
+   CLEANED_RAW!O1 — never from "now". The December 31
+   report does not arrive until early January, so a run
+   in January 2027 may legitimately belong to Database
+   2026. Keying off the clock would file it under the
+   wrong year.
+
+   Missing tab = hard stop, never a fallback to another
+   year. Create it ahead of time with:
+     py scripts/create_year_sheet.py --year <YEAR> --commit
+===================================================== */
+function getDbYear_(ss) {
+  if (REQUESTED_DB_YEAR_) return REQUESTED_DB_YEAR_;
+  const rawSheet = ss.getSheetByName("CLEANED_RAW");
+  if (!rawSheet) return null;
+  const rawDate = rawSheet.getRange("O1").getValue();
+  if (!(rawDate instanceof Date)) return null;
+  return Utilities.formatDate(rawDate, ss.getSpreadsheetTimeZone(), "yyyy");
+}
+
+function getDbSheetName_(ss) {
+  const year = getDbYear_(ss);
+  return year ? "Database " + year : null;
+}
+
+/* The year's Database tab, or null with a clear reason logged. Callers keep
+   their existing "required sheets missing — skipping" guards; the chain-level
+   check in assertDbSheet_() is what stops a run outright. */
+function getDbSheet_(ss) {
+  const name = getDbSheetName_(ss);
+  if (!name) {
+    Logger.log("getDbSheet_: CLEANED_RAW!O1 holds no report date — cannot tell " +
+               "which year's Database tab to use.");
+    return null;
+  }
+  const sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    Logger.log("getDbSheet_: '" + name + "' does not exist. Create it with " +
+               "scripts/create_year_sheet.py --year " + name.replace(/\D/g, "") +
+               " --commit before processing a report from that year.");
+    return null;
+  }
+  return sheet;
+}
+
+/* Fail the whole chain rather than let individual steps skip themselves and
+   leave the month half-written — or, worse, email branch managers off a
+   partially updated sheet. */
+function assertDbSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const name = getDbSheetName_(ss);
+  if (!name || !ss.getSheetByName(name)) {
+    throw new Error(
+      "Cannot resolve the Database tab for this report (" + (name || "no date in CLEANED_RAW!O1") +
+      "). Nothing has been written. Create the tab with " +
+      "scripts/create_year_sheet.py --year <YEAR> --commit, then re-run."
+    );
+  }
+  Logger.log("Target database tab: " + name);
+}
+
 function processAndFreezeProductionData() {
   Logger.log("Starting full process...");
+  assertDbSheet_();
   updateUnitColumnFromDatabase();
   queueDelistedAgents();           // queue agents marked "*" for PRISM verification (NON-destructive)
   appendUnknownAgentsToDatabase();
@@ -77,6 +158,7 @@ function processAndFreezeProductionData() {
 ===================================================== */
 function processReplayPhase() {
   Logger.log("Starting REPLAY phase (re-processing an old report)...");
+  assertDbSheet_();
   updateUnitColumnFromDatabase();
   freezeCurrentMonthValues({ includeYtdNap: false });
   freezeMonthlyRecCount();
@@ -92,7 +174,7 @@ function updateUnitColumnFromDatabase() {
 
   const FOLDER_ID = '1O00CGI9zSzsbGK4S_n3bTAehJ-TUcvrX';
   const RAW_SHEET_NAME = 'CLEANED_RAW';
-  const DB_SHEET_NAME = 'Database 2026';
+  // DB_SHEET_NAME removed — the tab is resolved per report year by getDbSheet_().
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
 
@@ -100,9 +182,9 @@ function updateUnitColumnFromDatabase() {
     ss.getSheetByName(RAW_SHEET_NAME) || ss.insertSheet(RAW_SHEET_NAME);
   rawSheet.clearContents();
 
-  const dbSheet = ss.getSheetByName(DB_SHEET_NAME);
+  const dbSheet = getDbSheet_(ss);
   if (!dbSheet) {
-    throw new Error(`Sheet not found: ${DB_SHEET_NAME}`);
+    throw new Error("Database tab for this report not found — see the log above.");
   }
 
   /* ---- Build AGENT CODE → UNIT map ---- */
@@ -113,7 +195,7 @@ function updateUnitColumnFromDatabase() {
   const unitIdx = headers.indexOf("UM NAME");
 
   if (codeIdx === -1 || unitIdx === -1) {
-    throw new Error("Required columns missing in Database 2026");
+    throw new Error("Required columns missing in " + dbSheet.getName());
   }
 
   const unitMap = {};
@@ -195,7 +277,7 @@ function updateUnitColumnFromDatabase() {
             status is TERMINATED/RESIGNED/CANCELLED), marks the
             queue row CHECKED.
      2. scripts/delete_terminated.py --commit
-          → deletes from Database 2026 ONLY the rows PRISM
+          → deletes from the year's Database tab ONLY the rows PRISM
             confirmed as TERMINATED. Dry-run by default.
 
    Queue columns: A=AGENT CODE, B=AGENT NAME, C=STATUS, D=DETECTED_AT
@@ -282,7 +364,7 @@ function appendUnknownAgentsToDatabase() {
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const rawSheet = ss.getSheetByName("CLEANED_RAW");
-  const dbSheet = ss.getSheetByName("Database 2026");
+  const dbSheet = getDbSheet_(ss);
 
   if (!rawSheet || !dbSheet) throw new Error("Sheets missing");
 
@@ -490,7 +572,7 @@ function freezeCurrentMonthValues(opts) {
   const includeYtdNap = !(opts && opts.includeYtdNap === false);
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const dbSheet = ss.getSheetByName("Database 2026");
+  const dbSheet = getDbSheet_(ss);
   const rawSheet = ss.getSheetByName("CLEANED_RAW");
 
   if (!dbSheet || !rawSheet) {
@@ -591,7 +673,7 @@ function freezeMonthlyRecCount() {
   Logger.log("Starting freezeMonthlyRecCount");
 
   const ss       = SpreadsheetApp.getActiveSpreadsheet();
-  const dbSheet  = ss.getSheetByName("Database 2026");
+  const dbSheet  = getDbSheet_(ss);
   const rawSheet = ss.getSheetByName("CLEANED_RAW");
 
   if (!dbSheet || !rawSheet) {
@@ -695,12 +777,12 @@ function freezeMonthlyRecCount() {
    STEP 3c: BRANCH APE reconciliation (Database vs CLEANED_RAW).
 
    Builds/refreshes a "BRANCH_APE_RECON" sheet comparing, per BRANCH:
-     • DB <MONTH> APE  = sum of the frozen "<MONTH> APE" column in Database 2026
+     • DB <MONTH> APE  = sum of the frozen "<MONTH> APE" column in Database <year>
      • RAW MTD APE     = sum of "MTD APE" in CLEANED_RAW for the same agents
      • DIFF            = DB − RAW  (0 means the freeze matches the raw report)
 
    CLEANED_RAW has no BRANCH column, so each raw row is attributed to a branch
-   via its AGENT CODE → BRANCH mapping from Database 2026. Raw agents with no
+   via its AGENT CODE → BRANCH mapping from Database <year>. Raw agents with no
    matching Database row are bucketed as "(unmatched)" so the column totals
    still tie out and explain any gap. Rows are sorted by |DIFF| so mismatches
    surface at the top; non-zero diffs are highlighted.
@@ -714,7 +796,7 @@ function buildBranchApeReconciliation() {
   const RECON_SHEET = "BRANCH_APE_RECON";
 
   const ss       = SpreadsheetApp.getActiveSpreadsheet();
-  const dbSheet  = ss.getSheetByName("Database 2026");
+  const dbSheet  = getDbSheet_(ss);
   const rawSheet = ss.getSheetByName("CLEANED_RAW");
 
   if (!dbSheet || !rawSheet) {
@@ -890,7 +972,7 @@ function buildBranchApeReconciliation() {
 
 /* =====================================================
    STEP 4: Email the branch production summary
-   Ranked by MTD APE. Computed from Database 2026 using
+   Ranked by MTD APE. Computed from Database <year> using
    the current report month detected from CLEANED_RAW!O1.
    Metrics per branch:
      - MTD APE        = sum of "<MONTH> APE"
@@ -911,7 +993,7 @@ function sendBranchSummaryEmail() {
   const NON_BRANCH = new Set(["", "FOR_DB_UPDATE", "UNKNOWN"]);
 
   const ss       = SpreadsheetApp.getActiveSpreadsheet();
-  const dbSheet  = ss.getSheetByName("Database 2026");
+  const dbSheet  = getDbSheet_(ss);
   const rawSheet = ss.getSheetByName("CLEANED_RAW");
 
   if (!dbSheet || !rawSheet) {
@@ -1262,8 +1344,8 @@ function testBranchSummaryEmail() {
 
 /* =====================================================
    TEST: Build the BRANCH_APE_RECON sheet on demand without
-   running the full pipeline. Requires CLEANED_RAW + Database
-   2026 to hold current data (O1 date populated, month frozen).
+   running the full pipeline. Requires CLEANED_RAW + the year's
+   Database tab to hold current data (O1 date populated, month frozen).
 ===================================================== */
 function testBranchApeReconciliation() {
   buildBranchApeReconciliation();

@@ -18,6 +18,7 @@ Usage:
 """
 
 import json
+from datetime import datetime
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -27,6 +28,10 @@ from core import config
 from core.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Fallback for ad-hoc callers only. Everything on the pipeline path passes an
+# explicit tab derived from the report date.
+DEFAULT_DB_SHEET = config.db_sheet_name(datetime.now().year)
 
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -65,7 +70,7 @@ def read_range(spreadsheet_id: str, range_name: str) -> list:
 
     Args:
         spreadsheet_id: The spreadsheet ID from its URL.
-        range_name:     A1 notation, e.g. "Database 2026!A:K".
+        range_name:     A1 notation, e.g. "Database 2027!A:K".
 
     Returns:
         List of rows (each row is a list of cell values as strings).
@@ -254,7 +259,7 @@ def delete_rows(spreadsheet_id: str, sheet_title: str, row_numbers_1indexed: lis
 
     Args:
         spreadsheet_id:       The spreadsheet ID.
-        sheet_title:          Tab name, e.g. "Database 2026".
+        sheet_title:          Tab name, e.g. "Database 2027".
         row_numbers_1indexed: List of 1-indexed sheet row numbers to delete.
 
     Returns:
@@ -335,18 +340,27 @@ def get_pending_agents(spreadsheet_id: str) -> list[dict]:
     return pending
 
 
-def find_agent_row(spreadsheet_id: str, agent_code: str) -> int | None:
+def find_agent_row(
+    spreadsheet_id: str,
+    agent_code: str,
+    db_sheet: str = DEFAULT_DB_SHEET,
+) -> int | None:
     """
-    Find the row number in 'Database 2026' where column G matches agent_code.
+    Find the row number in the year's Database tab where column G matches.
+
+    Args:
+        db_sheet: Tab to search, e.g. "Database 2027". Callers inside the
+                  pipeline pass the tab for the REPORT's year; the default
+                  exists only for ad-hoc scripts.
 
     Returns:
         1-indexed row number, or None if not found.
     """
-    rows = read_range(spreadsheet_id, "Database 2026!G:G")
+    rows = read_range(spreadsheet_id, f"{db_sheet}!G:G")
     for i, row in enumerate(rows, start=1):
         if row and str(row[0]).strip() == str(agent_code).strip():
             return i
-    logger.warning(f"Agent code {agent_code} not found in Database 2026 column G.")
+    logger.warning(f"Agent code {agent_code} not found in {db_sheet} column G.")
     return None
 
 
@@ -354,11 +368,12 @@ def update_agent_prism_data(
     spreadsheet_id: str,
     db_row: int,
     data: dict,
+    db_sheet: str = DEFAULT_DB_SHEET,
 ) -> bool:
     """
-    Write the 5 Prism fields for one agent into 'Database 2026'.
+    Write the 5 Prism fields for one agent into the year's Database tab.
 
-    Database 2026 column mapping:
+    Column mapping:
       B  — BRANCH          (replaces FOR_DB_UPDATE)
       D  — UM NAME         (from Prism: MANAGER)
       F  — RECRUITER NAME  (from Prism: RECRUITER)
@@ -367,7 +382,10 @@ def update_agent_prism_data(
 
     Args:
         spreadsheet_id: The spreadsheet ID.
-        db_row:         The 1-indexed row in Database 2026.
+        db_row:         The 1-indexed row in db_sheet.
+        db_sheet:       Tab to write to, e.g. "Database 2027". MUST be the
+                        same tab db_row was found in — a row number from one
+                        year's tab points at a different agent in another's.
         data: {
           "branch":          str,
           "um_name":         str,
@@ -381,23 +399,23 @@ def update_agent_prism_data(
     """
     updates = [
         {
-            "range":  f"Database 2026!B{db_row}",
+            "range":  f"{db_sheet}!B{db_row}",
             "values": [[data.get("branch", "")]],
         },
         {
-            "range":  f"Database 2026!D{db_row}",
+            "range":  f"{db_sheet}!D{db_row}",
             "values": [[data.get("um_name", "")]],
         },
         {
-            "range":  f"Database 2026!F{db_row}",
+            "range":  f"{db_sheet}!F{db_row}",
             "values": [[data.get("recruiter_name", "")]],
         },
         {
-            "range":  f"Database 2026!J{db_row}",
+            "range":  f"{db_sheet}!J{db_row}",
             "values": [[data.get("date_appointed", "")]],
         },
         {
-            "range":  f"Database 2026!K{db_row}",
+            "range":  f"{db_sheet}!K{db_row}",
             "values": [[data.get("birthdate", "")]],
         },
     ]
@@ -405,7 +423,7 @@ def update_agent_prism_data(
     success = batch_update(spreadsheet_id, updates)
     if success:
         logger.info(
-            f"Updated Database 2026 row {db_row}: "
+            f"Updated {db_sheet} row {db_row}: "
             f"branch={data.get('branch')}, "
             f"um={data.get('um_name')}, "
             f"recruiter={data.get('recruiter_name')}, "
